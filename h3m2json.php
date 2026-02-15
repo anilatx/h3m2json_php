@@ -320,7 +320,7 @@ class Context {
   //
   // Returns null if not found and emits a warning. $obj is only used for
   // message.
-  function resolveObject($key, object $obj = null) {
+  function resolveObject($key, ?object $obj = null) {
     $ref = &$this->objectIndex[$key];
     if (!isset($ref)) {
       $this->warning('%s references a non-existing object: %s',
@@ -792,7 +792,7 @@ abstract class Structure implements \JsonSerializable {
     // $value must be null if !$isAssigned (i.e. has only entry in $_meta but
     // not $this->$prop).
     $formatValue = function (array $options, $isAssigned, $value = null,
-        array $meta = null) use (&$formatValue) {
+        ?array $meta = null) use (&$formatValue) {
       $valueIndent = "       $options[indent] ";
       $options['indent'] .= '  ';
       $metaText = '';
@@ -3014,7 +3014,7 @@ class MapObject extends Structure {
   public $details; // ObjectDetails (never ObjectDetails_None), null
 
   static function unpackPassability(array $a, $trim = null,
-      Context $pack = null) {
+      ?Context $pack = null) {
     static $keys;
 
     if (!$keys) {
@@ -6012,7 +6012,7 @@ HELP;
       return;
     }
 
-    $dumpInfo = function (Structure $h3m, Context $cx = null) use ($outputPath) {
+    $dumpInfo = function (Structure $h3m, ?Context $cx = null) use ($outputPath) {
       $stream = $outputPath === '-' ? $this->errorStream : $this->outputStream;
       if ($ds = $this->dumpStructure) {
         fwrite($stream, $h3m->dump());
