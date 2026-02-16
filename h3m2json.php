@@ -311,7 +311,17 @@ class Context {
   // Returns true if the input H3M's format is HotA3 and the major sub-format
   // ($format1) is 3+.
   function isHotAv3() {
-    return $this->is('HotA3') and $this->h3m->format1 >= 3;
+    return $this->is('HotA3') and $this->isHotAFeatureLevelOrUp(3);
+  }
+
+  // Returns HotA feature level as stored in H3M->$format1, or 0 for non-HotA.
+  function hotaFeatureLevel() {
+    return $this->isHotA() ? (int) $this->h3m->format1 : 0;
+  }
+
+  // Returns true for HotA maps with feature level >= $level.
+  function isHotAFeatureLevelOrUp($level) {
+    return $this->isHotA() and $this->hotaFeatureLevel() >= $level;
   }
 
   // Returns index in H3M->$object by an object's .h3m ID number ($key is int)
@@ -514,6 +524,7 @@ class Context {
           break;
         case '':
           if ($Bn !== '') {
+            $Bn = (int) $Bn;
             if ($pack) {
               if (!is_array($value)) {
                 if (!$silent and ($value !== null or !$nullable)) {
@@ -522,27 +533,35 @@ class Context {
                 }
                 $value = [];
               }
-              $Bn *= 8;
-              $bits = '';
-              for ($i = 0; $i < $Bn; $i++) {
-                $ref = &$value[$i];
-                if (!$silent and !is_bool($ref) and $ref !== null) {
-                  $this->warning('$%s[%d]: bool value %s instead of bool/null',
-                    $name, $i, gettype($ref));
+              if ($Bn > 0) {
+                $Bn *= 8;
+                $bits = '';
+                for ($i = 0; $i < $Bn; $i++) {
+                  $ref = &$value[$i];
+                  if (!$silent and !is_bool($ref) and $ref !== null) {
+                    $this->warning('$%s[%d]: bool value %s instead of bool/null',
+                      $name, $i, gettype($ref));
+                  }
+                  $bits .= (int) (bool) $ref;
                 }
-                $bits .= (int) (bool) $ref;
-              }
-              if (!$silent and array_diff_key($value, range(0, $Bn - 1))) {
+                if (!$silent and array_diff_key($value, range(0, $Bn - 1))) {
+                  $this->warning('$%s: extraneous bitfield keys', $name);
+                }
+                $bits = array_map('bindec', array_map('strrev', str_split($bits, 8)));
+                $this->stream->write(pack('C*', ...$bits));
+              } elseif (!$silent and $value) {
                 $this->warning('$%s: extraneous bitfield keys', $name);
               }
-              $bits = array_map('bindec', array_map('strrev', str_split($bits, 8)));
-              $this->stream->write(pack('C*', ...$bits));
             } else {
-              $value = unpack('C*', $this->stream->read($Bn));
-              $value = array_map(function ($c) {
-                return strrev(sprintf('%08b', $c));
-              }, $value);
-              $value = array_map('boolval', str_split(join($value)));
+              if ($Bn > 0) {
+                $value = unpack('C*', $this->stream->read($Bn));
+                $value = array_map(function ($c) {
+                  return strrev(sprintf('%08b', $c));
+                }, $value);
+                $value = array_map('boolval', str_split(join($value)));
+              } else {
+                $value = [];
+              }
             }
           }
       }
@@ -1402,15 +1421,27 @@ class H3M extends Structure {
 
   // HotA: 180 (huge), 216 (extra huge), 252 (giant).
   static $sizeTexts = [36 => 'small', 72 => 'medium', 108 => 'large',
-                       144 => 'extraLarge'];
+                       144 => 'extraLarge', 180 => 'huge',
+                       216 => 'extraHuge', 252 => 'giant'];
 
   // Set to Context::VERSION by Context->readUncompressedH3M().
   public $_version; // int
 
   public $format; // str if known, else int; on read, null (-ap) indicates totally bad input file; on write, null = SoD
-  public $format1; // int if HotA, else null; major sub-format number; typically 1 or 3
-  public $format2; // int if HotA, else null; typically 0
-  public $format3; // int if isHotAv3(), else null; typically 12
+  public $format1; // int if HotA, else null; HotA feature level
+  public $format2; // int if HotA, else null; legacy CLI summary field
+  public $format3; // int if HotA, else null; legacy CLI summary field
+  public $hotaVersionMajor; // int if HotA level 8+, else null
+  public $hotaVersionMinor; // int if HotA level 8+, else null
+  public $hotaVersionPatch; // int if HotA level 8+, else null
+  public $mirrorMap; // bool if HotA level 1+, else null
+  public $arenaMap; // bool if HotA level 1+, else null
+  public $terrainTypeCount; // int if HotA level 2+, else null
+  public $factionTypeCount; // int if HotA level 5+, else null
+  public $allowedDifficulties; // int bitmask if HotA level 5+, else null
+  public $canHireDefeatedHeroes; // bool if HotA level 7+, else null
+  public $forceMatchingHotaVersion; // bool if HotA level 8+, else null
+  public $hota9HeaderUnknown; // int if HotA level 9+, else null
   public $isPlayable; // bool; on write, null = true
   public $size; // int
   public $sizeText; // str if known, else null
@@ -1424,8 +1455,13 @@ class H3M extends Structure {
   public $lossCondition; // LossCondition, null for normal
   public $startingHeroes; // array of enabled HOTRAITS.TXT index; on write, null = all enabled
   public $placeholderHeroes = []; // array of HOTRAITS.TXT index
+  public $heroPostHota5 = []; // hash of hero index => {alwaysAddSkills, cannotGainXp, level}
   public $specialWeeks; // bool if HotA, else null
+  public $combinedArtifactsCount; // int if HotA level 1+, else null
+  public $combinedArtifacts; // bitmask array if HotA level 1+, else null
   public $roundLimit; // int if HotA and is set, else null
+  public $blockedHeroRecruitment; // array of bool (8 players) if HotA level 5+, else null
+  public $hota9MapOptionsUnknown; // int if HotA level 9+, else null
   public $unavailableArtifacts = []; // array of enabled ARTRAITS.TXT index
   public $unavailableSpells = []; // array of enabled SPTRAITS.TXT index
   public $unavailableSkills = []; // array of enabled SSTRAITS.TXT index
@@ -1436,12 +1472,46 @@ class H3M extends Structure {
   public $objects = []; // array of MapObject
   public $events = []; // array of Event
 
+  protected $_hotaScriptBlocksPresent = false; // bool, internal read-time hint
+
   protected function readH3M(Context $cx, array $options) {
     $this->unpack($cx, 'V format');
 
     if ($cx->isHotA()) {
-      $this->unpack($cx, 'V format1/v format2');
-      $cx->isHotAv3() and $this->unpack($cx, 'V format3');
+      $this->unpack($cx, 'V format1');
+
+      if ($cx->isHotAFeatureLevelOrUp(8)) {
+        $this->unpack($cx,
+          'V hotaVersionMajor/V hotaVersionMinor/V hotaVersionPatch');
+      }
+
+      if ($cx->isHotAFeatureLevelOrUp(1)) {
+        $this->unpack($cx, 'b mirrorMap/b arenaMap');
+      }
+
+      if ($cx->isHotAFeatureLevelOrUp(2)) {
+        $this->unpack($cx, 'V terrainTypeCount');
+      }
+
+      if ($cx->isHotAFeatureLevelOrUp(5)) {
+        $this->unpack($cx, 'V factionTypeCount/C allowedDifficulties');
+      }
+
+      if ($cx->isHotAFeatureLevelOrUp(7)) {
+        $this->unpack($cx, 'b canHireDefeatedHeroes');
+      }
+
+      if ($cx->isHotAFeatureLevelOrUp(8)) {
+        $this->unpack($cx, 'b forceMatchingHotaVersion');
+      }
+
+      if ($cx->isHotAFeatureLevelOrUp(9)) {
+        $this->unpack($cx, 'V hota9HeaderUnknown');
+        if ($this->hota9HeaderUnknown !== 0) {
+          $cx->warning('$%s: expected 0, got %d',
+            'hota9HeaderUnknown', $this->hota9HeaderUnknown);
+        }
+      }
     }
 
     $this->unpack($cx, 'b isPlayable/V size/b twoLevels');
@@ -1495,8 +1565,8 @@ class H3M extends Structure {
     $unpackHeroCount = function ($name) use ($cx) {
       list($count) = $this->unpack($cx, "V $name", false);
       $expected = $this->heroCount($cx);
-      if ($count !== $expected) {
-        $cx->warning('$%s: expected %d, got %d', $name, $expected, $count);
+      if ($count > $expected) {
+        $cx->warning('$%s: exceeds max %d, got %d', $name, $expected, $count);
       }
       return $count;
     };
@@ -1532,17 +1602,41 @@ class H3M extends Structure {
 
     if ($cx->isHotA()) {
       $this->unpack($cx, 'b specialWeeks/z 3');   // b+z3 = uint32
-      list($unknown) = $this->unpack($cx, 'v unknown/z 4', false);
-      if ($unknown !== 16) {
-        $cx->warning('$%s: expected 16, got %d', 'unknown', $unknown);
-      }
-      $cx->isHotAv3() and $this->unpack($cx, 'V roundLimit');
-      $this->roundLimit === 0xFFFFFFFF and $this->roundLimit = null;
 
-      list($artCount) = $this->unpack($cx, 'V unavailableArtifactCount', false);
+      if ($cx->isHotAFeatureLevelOrUp(1)) {
+        $this->unpack($cx, 'S combinedArtifactsCount');
+        if ($this->combinedArtifactsCount < 0) {
+          $cx->warning('$%s: expected >= 0, got %d',
+            'combinedArtifactsCount', $this->combinedArtifactsCount);
+          $this->combinedArtifactsCount = 0;
+        }
+        $this->unpack($cx,
+          'Bk'.static::bitfieldLength($this->combinedArtifactsCount).' combinedArtifacts');
+      }
+
+      if ($cx->isHotAFeatureLevelOrUp(3)) {
+        $this->unpack($cx, 'S roundLimit');
+        $this->roundLimit === -1 and $this->roundLimit = null;
+      }
+
+      if ($cx->isHotAFeatureLevelOrUp(5)) {
+        $flags = unpack('C*', $cx->stream->read(count(static::$playerss)));
+        $this->blockedHeroRecruitment = [];
+        foreach ($flags as $i => $flag) {
+          if ($flag > 1) {
+            $cx->warning('$blockedHeroRecruitment[%d]: bool value 0x%02X instead of 00/01',
+              $i - 1, $flag);
+          }
+          $this->blockedHeroRecruitment[] = (bool) $flag;
+        }
+      }
+
+      $artCount = $cx->isHotAFeatureLevelOrUp(9)
+        ? $this->readHotaScriptsAndArtifactCount($cx)
+        : $this->unpack($cx, 'V unavailableArtifactCount', false)[0];
       $expected = $this->artifactCount($cx);
-      if ($artCount !== $expected) {
-        $cx->warning('$%s: expected %d, got %d', 'unavailableArtifactCount',
+      if ($artCount > $expected) {
+        $cx->warning('$%s: exceeds max %d, got %d', 'unavailableArtifactCount',
           $expected, $artCount);
       }
     } else {
@@ -1569,7 +1663,7 @@ class H3M extends Structure {
 
       if ($count !== $startingHeroCount) {
         $cx->warning('$heroCount (%d) mismatches $startingHeroCount (%d)',
-          $heroCount, $startingHeroCount);
+          $count, $startingHeroCount);
       }
 
       foreach (range(0, $count - 1) as $type) {
@@ -1579,6 +1673,17 @@ class H3M extends Structure {
           if (isset($customHeroes[$type])) {
             $hero->mergeFrom($customHeroes[$type], ['face', 'name', 'players']);
           }
+        }
+      }
+
+      if ($cx->isHotAFeatureLevelOrUp(5)) {
+        foreach (range(0, $count - 1) as $type) {
+          $meta = $cx->unpack('b alwaysAddSkills/b cannotGainXp/S level');
+          $this->heroPostHota5[$type] = [
+            'alwaysAddSkills' => $meta['alwaysAddSkills']['value'],
+            'cannotGainXp' => $meta['cannotGainXp']['value'],
+            'level' => $meta['level']['value'],
+          ];
         }
       }
 
@@ -1639,7 +1744,7 @@ class H3M extends Structure {
     }
 
     if ($diff = array_diff(array_keys($kinds), array_column($this->objects, 'kind'))
-        and $diff !== [0, 1]) {
+        and $diff !== [0] and $diff !== [0, 1]) {
       $cx->warning('unused object kinds: %s', join(' ', $diff));
     }
 
@@ -1661,19 +1766,423 @@ class H3M extends Structure {
   }
 
   protected function heroCount(Context $cx) {
-    if ($cx->is('HotA3')) {
-      return $cx->isHotAv3() ? 179 : 178;
+    if ($cx->isHotA()) {
+      $level = $cx->hotaFeatureLevel();
+      if ($level >= 7) {
+        return 215;
+      } elseif ($level >= 5) {
+        return 198;
+      } else {
+        return $level >= 3 ? 179 : 178;
+      }
     } else {
       return $cx->isOrUp('AB') ? 156 : 128;
     }
   }
 
   protected function artifactCount(Context $cx) {
-    if ($cx->is('HotA3')) {
-      return $cx->isHotAv3() ? 165 : 163;
+    if ($cx->isHotA()) {
+      $level = $cx->hotaFeatureLevel();
+      if ($level >= 5) {
+        return 166;
+      } else {
+        return $level >= 3 ? 165 : 163;
+      }
     } else {
       return $cx->isOrUp('SoD') ? 141 : $cx->isOrUp('AB') + 128;
     }
+  }
+
+  protected function readHotaScriptsAndArtifactCount(Context $cx) {
+    if (!$cx->isHotAFeatureLevelOrUp(9)) {
+      return $this->readHotaScriptInt32($cx);
+    }
+
+    // HotA 1.8 maps in the wild exist in two layouts:
+    // 1) with script-activation bool before artifacts block (VCMI layout)
+    // 2) without script block at all, with artifacts count directly here.
+    // If first byte is not a bool, treat it as the first byte of artifact count.
+    $first = ord($cx->stream->read(1));
+    if ($first !== 0 and $first !== 1) {
+      $this->_hotaScriptBlocksPresent = false;
+      $artCountBytes = chr($first).$cx->stream->read(3);
+      return unpack('V', $artCountBytes)[1];
+    }
+
+    $scriptsActive = (bool) $first;
+    $this->_hotaScriptBlocksPresent = $scriptsActive;
+    if ($scriptsActive) {
+      for ($i = 0; $i < 4; $i++) {
+        $this->readHotaScriptEventList($cx);
+      }
+
+      // nextVariableID, nextHeroEventID, nextPlayerEventID, nextTownEventID,
+      // nextQuestEventID
+      for ($i = 0; $i < 5; $i++) {
+        $this->readHotaScriptInt32($cx);
+      }
+
+      $variablesCount = $this->readHotaScriptInt32($cx);
+      $variablesCount = $this->hotaScriptCount($variablesCount, 'variablesCount');
+      while ($variablesCount--) {
+        $this->readHotaScriptInt32($cx); // unique variable ID
+        $cx->readString(); // variable name
+        $this->readHotaScriptBool($cx); // save in campaign
+        $this->readHotaScriptBool($cx); // import from previous map
+        $this->readHotaScriptInt32($cx); // initial value
+      }
+
+      // hero/player/town/quest events plus variable map.
+      for ($i = 0; $i < 5; $i++) {
+        $mappingSize = $this->readHotaScriptInt32($cx);
+        $mappingSize = $this->hotaScriptCount($mappingSize, 'eventMappingSize');
+        $mappingSize and $cx->stream->read($mappingSize * 4);
+      }
+    }
+
+    return $this->readHotaScriptInt32($cx);
+  }
+
+  protected function readHotaScriptEventList(Context $cx) {
+    $eventsCount = $this->readHotaScriptInt32($cx);
+    $eventsCount = $this->hotaScriptCount($eventsCount, 'scriptEventCount');
+    while ($eventsCount--) {
+      $this->readHotaScriptInt32($cx); // event ID
+      $this->readHotaScriptActions($cx);
+      $cx->readString(); // event name
+    }
+  }
+
+  protected function readHotaScriptActions(Context $cx) {
+    // Action block header.
+    $this->readHotaScriptInt32($cx);
+    $this->readHotaScriptInt8($cx);
+
+    $actionsCount = $this->readHotaScriptInt32($cx);
+    $actionsCount = $this->hotaScriptCount($actionsCount, 'actionsCount');
+    while ($actionsCount--) {
+      $action = $this->readHotaScriptInt32($cx);
+      switch ($action) {
+        case 1:   // CONDITIONAL_CHAIN
+          for (;;) {
+            $this->readHotaScriptCondition($cx);
+            $this->readHotaScriptActions($cx);
+            $this->readHotaScriptBool($cx); // unknown
+            $more = $this->readHotaScriptInt32($cx); // 0/1
+            if ($more === 0) { break; }
+          }
+          $this->readHotaScriptInt32($cx); // unknown tail
+          break;
+        case 2:   // SET_VARIABLE_CONDITIONAL
+          $this->readHotaScriptInt32($cx); // variable ID
+          $this->readHotaScriptCondition($cx);
+          $this->readHotaScriptExpression($cx);
+          $this->readHotaScriptExpression($cx);
+          break;
+        case 3:   // MODIFY_VARIABLE
+          $this->readHotaScriptInt32($cx); // variable ID
+          $this->readHotaScriptInt8($cx);  // mode
+          $this->readHotaScriptExpressionInternal($cx);
+          break;
+        case 4:   // RESOURCES
+          $this->readHotaScriptInt8($cx);  // mode
+          for ($i = 0; $i < 7; $i++) {
+            $this->readHotaScriptExpression($cx);
+          }
+          $this->readHotaScriptBool($cx); // show message
+          break;
+        case 5:   // REMOVE_CURRENT_OBJECT_OR_FINISH_QUEST
+        case 27:  // DISABLE_EVENT
+          break;
+        case 6:   // SHOW_REWARDS_MESSAGE
+          $cx->readString();
+          $this->readHotaScriptActions($cx);
+          break;
+        case 7:   // QUEST_ACTION
+          $this->readHotaScriptCondition($cx);
+          $cx->readString();
+          $cx->readString();
+          $cx->readString();
+          $cx->readString();
+          $this->readHotaScriptActions($cx);
+          $this->readHotaScriptBool($cx); // unknown bool
+          break;
+        case 8:   // CREATURES
+          $this->readHotaScriptBool($cx); // take creatures
+          $this->readHotaScriptInt32($cx); // creature ID
+          $this->readHotaScriptExpression($cx); // amount
+          $this->readHotaScriptBool($cx); // show message
+          break;
+        case 9:   // ARTIFACT
+          $this->readHotaScriptBool($cx); // take artifact
+          $this->readHotaScriptInt32($cx); // artifact ID
+          $this->readHotaScriptInt32($cx); // spell ID for scroll
+          $this->readHotaScriptBool($cx); // show message
+          break;
+        case 10:  // CONSTRUCT_BUILDING
+          $this->readHotaScriptInt32($cx); // building ID
+          $this->readHotaScriptInt16($cx); // unknown
+          $this->readHotaScriptInt16($cx); // unknown
+          $this->readHotaScriptBool($cx); // show message
+          break;
+        case 11:  // SET_QUEST_HINT
+          $cx->readString();
+          $images = $this->hotaScriptCount($this->readHotaScriptInt32($cx), 'hintImageCount');
+          while ($images--) {
+            $this->readHotaScriptInt32($cx); // image type
+            $this->readHotaScriptInt32($cx); // image subtype
+            $this->readHotaScriptExpression($cx);
+          }
+          $this->readHotaScriptBool($cx); // show in log
+          break;
+        case 12:  // SHOW_QUESTION
+          $imageShowType = $this->readHotaScriptInt8($cx);
+          $cx->readString();
+          $this->readHotaScriptActions($cx);
+          $this->readHotaScriptActions($cx);
+          if ($imageShowType === 2) {
+            $this->readHotaScriptActions($cx);
+          }
+          $images = 2;
+          if ($imageShowType === 0 || $imageShowType === 3) {
+            $images = $this->hotaScriptCount(
+              $this->readHotaScriptInt32($cx), 'questionImageCount');
+          }
+          while ($images--) {
+            $this->readHotaScriptInt32($cx); // image type
+            $this->readHotaScriptInt32($cx); // image subtype
+            $this->readHotaScriptExpression($cx);
+          }
+          if ($imageShowType === 1 || $imageShowType === 2) {
+            $this->readHotaScriptBool($cx); // show OR between images
+            $this->readHotaScriptInt32($cx); // unknown
+          }
+          break;
+        case 13:  // CONDITIONAL
+          $this->readHotaScriptCondition($cx);
+          $this->readHotaScriptActions($cx);
+          $this->readHotaScriptActions($cx);
+          break;
+        case 14:  // CREATURES_TO_HIRE
+          $this->readHotaScriptInt32($cx); // dwelling index
+          $this->readHotaScriptExpression($cx); // amount
+          $this->readHotaScriptInt32($cx); // unknown
+          $this->readHotaScriptBool($cx); // show message
+          break;
+        case 15:  // SPELL
+          $this->readHotaScriptInt32($cx); // spell ID
+          $this->readHotaScriptBool($cx); // show message
+          break;
+        case 16:  // EXPERIENCE
+          $this->readHotaScriptExpression($cx);
+          $this->readHotaScriptBool($cx); // show message
+          break;
+        case 17:  // SPELL_POINTS
+          $this->readHotaScriptExpression($cx);
+          $this->readHotaScriptInt32($cx); // mode
+          $this->readHotaScriptBool($cx); // show message
+          break;
+        case 18:  // MOVEMENT_POINTS
+          $this->readHotaScriptExpression($cx);
+          $this->readHotaScriptInt32($cx); // mode
+          $this->readHotaScriptBool($cx); // show message
+          break;
+        case 19:  // PRIMARY_SKILL
+          $this->readHotaScriptExpression($cx);
+          $this->readHotaScriptInt32($cx); // skill
+          $this->readHotaScriptBool($cx); // show message
+          break;
+        case 20:  // SECONDARY_SKILL
+          $this->readHotaScriptInt32($cx); // mastery
+          $this->readHotaScriptInt32($cx); // skill
+          $this->readHotaScriptBool($cx); // show message
+          break;
+        case 21:  // LUCK
+        case 22:  // MORALE
+          $this->readHotaScriptInt32($cx); // amount
+          $this->readHotaScriptBool($cx); // show message
+          break;
+        case 23:  // START_COMBAT
+          for ($i = 0; $i < 7; $i++) {
+            $this->readHotaScriptExpression($cx);
+            $this->readHotaScriptInt32($cx); // creature ID
+          }
+          break;
+        case 24:  // EXECUTE_EVENT
+          $this->readHotaScriptInt32($cx); // event type
+          $this->readHotaScriptInt32($cx); // event ID
+          break;
+        case 25:  // WAR_MACHINE
+          $this->readHotaScriptBool($cx); // take machine
+          $this->readHotaScriptInt32($cx); // machine artifact ID
+          $cx->stream->read(4); // garbage
+          $this->readHotaScriptBool($cx); // show message
+          break;
+        case 26:  // SPELLBOOK
+          $this->readHotaScriptBool($cx); // take spellbook
+          $cx->stream->read(8); // garbage
+          $this->readHotaScriptBool($cx); // show message
+          break;
+        case 28:  // LOOP_FOR
+          $this->readHotaScriptActions($cx); // loop body
+          $this->readHotaScriptExpression($cx); // initial value
+          $this->readHotaScriptExpression($cx); // final value
+          $this->readHotaScriptInt32($cx); // variable ID
+          break;
+        case 29:  // SHOW_MESSAGE
+          $cx->readString();
+          $images = $this->hotaScriptCount($this->readHotaScriptInt32($cx), 'messageImageCount');
+          while ($images--) {
+            $this->readHotaScriptInt32($cx); // image type
+            $this->readHotaScriptInt32($cx); // image subtype
+            $this->readHotaScriptExpression($cx);
+          }
+          break;
+        default:
+          throw new \RuntimeException('Unknown HotA script action code: '.$action);
+      }
+    }
+  }
+
+  protected function readHotaScriptCondition(Context $cx) {
+    $this->readHotaScriptBool($cx); // unknown, expected true
+    $this->readHotaScriptConditionInternal($cx);
+  }
+
+  protected function readHotaScriptConditionInternal(Context $cx) {
+    switch ($this->readHotaScriptInt32($cx)) {
+      case 0:   // CONSTANT
+        $this->readHotaScriptBool($cx);
+        break;
+      case 1:   // ALL_OF
+      case 2:   // ANY_OF
+        $count = $this->hotaScriptCount($this->readHotaScriptInt32($cx), 'conditionArgCount');
+        while ($count--) {
+          $this->readHotaScriptConditionInternal($cx);
+        }
+        break;
+      case 3:   // LESSER
+      case 4:   // GREATER
+      case 5:   // EQUAL
+      case 8:   // GREATER_OR_EQUAL
+      case 9:   // LESSER_OR_EQUAL
+      case 10:  // NOT_EQUAL
+        $this->readHotaScriptExpression($cx);
+        $this->readHotaScriptExpression($cx);
+        break;
+      case 6:   // NOT
+        $this->readHotaScriptCondition($cx);
+        break;
+      case 7:   // HAS_ARTIFACT
+        $this->readHotaScriptInt32($cx); // artifact ID
+        $this->readHotaScriptInt32($cx); // scroll spell ID
+        break;
+      case 11:  // CURRENT_PLAYER
+      case 17:  // PLAYER_DEFEATED
+      case 19:  // PLAYER_IS_HUMAN
+        $this->readHotaScriptInt32($cx); // player
+        break;
+      case 12:  // HERO_OWNER
+      case 14:  // PLAYER_DEFEATED_MONSTER
+      case 15:  // PLAYER_DEFEATED_HERO
+      case 18:  // PLAYER_OWNS_TOWN
+        $this->readHotaScriptInt32($cx);
+        $this->readHotaScriptInt32($cx);
+        break;
+      case 16:  // HERO_SECONDARY_SKILL
+        $this->readHotaScriptInt32($cx); // skill
+        $this->readHotaScriptInt32($cx); // mastery
+        break;
+      case 20:  // PLAYER_STARTING_FACTION
+        $this->readHotaScriptInt32($cx); // player
+        $this->readHotaScriptInt32($cx); // faction
+        break;
+      case 21:  // TOWN_IS_NEUTRAL
+        break;
+      default:
+        throw new \RuntimeException('Unknown HotA script condition code.');
+    }
+  }
+
+  protected function readHotaScriptExpression(Context $cx) {
+    $isExpression = $this->readHotaScriptBool($cx);
+    if (!$isExpression) {
+      $this->readHotaScriptInt32($cx); // raw constant
+      return;
+    }
+    $this->readHotaScriptExpressionInternal($cx);
+  }
+
+  protected function readHotaScriptExpressionInternal(Context $cx) {
+    $this->readHotaScriptBool($cx); // unknown, expected true
+    switch ($this->readHotaScriptInt32($cx)) {
+      case 0:   // INTEGER_VALUE
+      case 1:   // VARIABLE_VALUE
+      case 11:  // COMPARE_DIFFICULTY
+      case 15:  // HERO_PRIMARY_SKILL
+        $this->readHotaScriptInt32($cx);
+        break;
+      case 2:   // NEGATE
+        $this->readHotaScriptInt32($cx); // unknown, expected 1
+        $this->readHotaScriptExpression($cx);
+        break;
+      case 3:   // ADD
+      case 4:   // SUBSTRACT
+      case 6:   // MULTIPLY
+      case 7:   // DIVIDE
+      case 8:   // REMAINDER
+        $this->readHotaScriptExpressionInternal($cx);
+        $this->readHotaScriptExpressionInternal($cx);
+        break;
+      case 5:   // RESOURCE
+        $this->readHotaScriptInt8($cx);  // player (can be negative special)
+        $this->readHotaScriptInt32($cx); // resource
+        break;
+      case 9:   // CREATURE_COUNT_IN_ARMY
+        $this->readHotaScriptInt32($cx);
+        break;
+      case 17:  // HERO_OWNED_ARTIFACTS
+        $this->readHotaScriptInt32($cx); // artifact
+        $this->readHotaScriptInt32($cx); // scroll spell
+        break;
+      case 10:  // CURRENT_DIFFICULTY
+      case 12:  // CURRENT_DATE
+      case 13:  // HERO_EXPERIENCE
+      case 14:  // HERO_LEVEL
+        break;
+      case 16:  // RANDOM_NUMBER
+        $this->readHotaScriptExpression($cx);
+        $this->readHotaScriptExpression($cx);
+        break;
+      default:
+        throw new \RuntimeException('Unknown HotA script expression code.');
+    }
+  }
+
+  protected function hotaScriptCount($count, $field) {
+    if (!is_int($count)) {
+      throw new \RuntimeException("HotA script $field is not an integer.");
+    }
+    if ($count < 0) {
+      throw new \RuntimeException("HotA script $field is negative: $count.");
+    }
+    return $count;
+  }
+
+  protected function readHotaScriptBool(Context $cx) {
+    return $cx->unpack('b value', [], false)['value']['value'];
+  }
+
+  protected function readHotaScriptInt8(Context $cx) {
+    return $cx->unpack('c value', [], false)['value']['value'];
+  }
+
+  protected function readHotaScriptInt16(Context $cx) {
+    return $cx->unpack('s value', [], false)['value']['value'];
+  }
+
+  protected function readHotaScriptInt32(Context $cx) {
+    return $cx->unpack('S value', [], false)['value']['value'];
   }
 
   protected function writeH3M(Context $cx, array $options) {
@@ -1682,8 +2191,60 @@ class H3M extends Structure {
     ]);
 
     if ($cx->isHotA()) {
-      $this->pack($cx, 'V format1/v format2');
-      $cx->isHotAv3() and $this->pack($cx, 'V format3');
+      $this->pack($cx, 'V format1');
+
+      if ($cx->isHotAFeatureLevelOrUp(8)) {
+        $this->pack($cx,
+          'V hotaVersionMajor/V hotaVersionMinor/V hotaVersionPatch', [
+            'hotaVersionMajor' => ['value' =>
+              isset($this->hotaVersionMajor) ? $this->hotaVersionMajor : 1],
+            'hotaVersionMinor' => ['value' =>
+              isset($this->hotaVersionMinor) ? $this->hotaVersionMinor : 8],
+            'hotaVersionPatch' => ['value' =>
+              isset($this->hotaVersionPatch) ? $this->hotaVersionPatch : 0],
+          ]);
+      }
+
+      if ($cx->isHotAFeatureLevelOrUp(1)) {
+        $this->pack($cx, 'b mirrorMap/b arenaMap');
+      }
+
+      if ($cx->isHotAFeatureLevelOrUp(2)) {
+        $this->pack($cx, 'V terrainTypeCount', [
+          'terrainTypeCount' => ['value' =>
+            isset($this->terrainTypeCount) ? $this->terrainTypeCount : 12],
+        ]);
+      }
+
+      if ($cx->isHotAFeatureLevelOrUp(5)) {
+        $this->pack($cx, 'V factionTypeCount/C allowedDifficulties', [
+          'factionTypeCount' => ['value' =>
+            isset($this->factionTypeCount) ? $this->factionTypeCount : count(Player::$townss)],
+          'allowedDifficulties' => ['value' =>
+            isset($this->allowedDifficulties) ? $this->allowedDifficulties : 31],
+        ]);
+      }
+
+      if ($cx->isHotAFeatureLevelOrUp(7)) {
+        $this->pack($cx, 'b canHireDefeatedHeroes', [
+          'canHireDefeatedHeroes' => ['value' =>
+            isset($this->canHireDefeatedHeroes) ? $this->canHireDefeatedHeroes : true],
+        ]);
+      }
+
+      if ($cx->isHotAFeatureLevelOrUp(8)) {
+        $this->pack($cx, 'b forceMatchingHotaVersion', [
+          'forceMatchingHotaVersion' => ['value' =>
+            isset($this->forceMatchingHotaVersion) ? $this->forceMatchingHotaVersion : false],
+        ]);
+      }
+
+      if ($cx->isHotAFeatureLevelOrUp(9)) {
+        $this->pack($cx, 'V hota9HeaderUnknown', [
+          'hota9HeaderUnknown' => ['value' =>
+            isset($this->hota9HeaderUnknown) ? $this->hota9HeaderUnknown : 0],
+        ]);
+      }
     }
 
     $this->pack($cx, 'b isPlayable/V size/b twoLevels', [
@@ -1820,12 +2381,58 @@ class H3M extends Structure {
     $this->pack($cx, 'z 31');
 
     if ($cx->isHotA()) {
-      $this->pack($cx, 'b specialWeeks/z 3/v unknown/z 4', [
-        'unknown' => ['value' => 16],
-      ]);
+      $this->pack($cx, 'b specialWeeks/z 3');
 
-      if ($cx->isHotAv3()) {
-        $this->pack($cx, 'V roundLimit', $this->packDefault($cx, 'roundLimit', 0xFFFFFFFF));
+      if ($cx->isHotAFeatureLevelOrUp(1)) {
+        $combinedCount = isset($this->combinedArtifactsCount)
+          ? $this->combinedArtifactsCount : 0;
+        if ($combinedCount < 0) {
+          $cx->warning('$%s: expected >= 0, got %d',
+            'combinedArtifactsCount', $combinedCount);
+          $combinedCount = 0;
+        }
+        $this->pack($cx, 'S combinedArtifactsCount',
+          ['combinedArtifactsCount' => ['value' => $combinedCount]]);
+        $this->pack($cx,
+          'Bk'.static::bitfieldLength($combinedCount).' combinedArtifacts', [
+            'combinedArtifacts' => ['value' =>
+              isset($this->combinedArtifacts) ? $this->combinedArtifacts
+                : array_fill(0, static::bitfieldLength($combinedCount) * 8, false)],
+          ]);
+      }
+
+      if ($cx->isHotAFeatureLevelOrUp(3)) {
+        $this->pack($cx, 'S roundLimit', $this->packDefault($cx, 'roundLimit', -1));
+      }
+
+      if ($cx->isHotAFeatureLevelOrUp(5)) {
+        $flags = isset($this->blockedHeroRecruitment)
+          ? $this->blockedHeroRecruitment
+          : array_fill(0, count(static::$playerss), false);
+        $bytes = [];
+        foreach (array_values($flags) as $i => $flag) {
+          if (!is_bool($flag) and $flag !== null) {
+            $cx->warning('$blockedHeroRecruitment[%d]: bool value %s instead of bool/null',
+              $i, gettype($flag));
+          }
+          $bytes[] = (int) (bool) $flag;
+        }
+        count($bytes) < count(static::$playerss) and
+          $bytes += array_fill(count($bytes), count(static::$playerss) - count($bytes), 0);
+        if (count($bytes) > count(static::$playerss)) {
+          $cx->warning('$%s: extraneous members', 'blockedHeroRecruitment');
+        }
+        $cx->stream->write(pack('C*', ...array_slice($bytes, 0, count(static::$playerss))));
+      }
+
+      if ($cx->isHotAFeatureLevelOrUp(9)) {
+        $this->pack($cx, 'C hota9MapOptionsUnknown', [
+          'hota9MapOptionsUnknown' => ['value' =>
+            isset($this->hota9MapOptionsUnknown) ? $this->hota9MapOptionsUnknown : 0],
+        ]);
+        if ($this->_hotaScriptBlocksPresent) {
+          $cx->warning('HotA script blocks are not serialized and will be omitted');
+        }
       }
 
       $this->pack($cx, 'V unavailableArtifactCount', $this->artifactCount($cx));
@@ -1863,6 +2470,24 @@ class H3M extends Structure {
         $write = $hero->isCustomHero($cx) || $hero->hasOverrides();
         $this->pack($cx, 'b hero', $write);
         $write and $hero->writeUncompressedH3M($cx);
+      }
+
+      if ($cx->isHotAFeatureLevelOrUp(5)) {
+        foreach (range(0, $this->heroCount($cx) - 1) as $type) {
+          $post = isset($this->heroPostHota5[$type])
+            ? $this->heroPostHota5[$type] : [];
+          $cx->unpack('b alwaysAddSkills/b cannotGainXp/S level', [
+            'alwaysAddSkills' => ['value' =>
+              array_key_exists('alwaysAddSkills', $post)
+                ? $post['alwaysAddSkills'] : true],
+            'cannotGainXp' => ['value' =>
+              array_key_exists('cannotGainXp', $post)
+                ? $post['cannotGainXp'] : false],
+            'level' => ['value' =>
+              array_key_exists('level', $post)
+                ? $post['level'] : 1],
+          ], true);
+        }
       }
     } else {
       foreach ($this->heroes /*Hash*/ as $hero) {
@@ -1974,9 +2599,10 @@ class H3M extends Structure {
 class Player extends Structure {
   static $behaviors = ['random', 'warrior', 'builder', 'explorer'];
 
-  // HotA: 9 => cove.
+  // HotA: 9 => cove, 10 => factory, 11 => bulwark.
   static $townss = ['castle', 'rampart', 'tower', 'inferno', 'necropolis',
-                    'dungeon', 'stronghold', 'fortress', 'conflux'];
+                    'dungeon', 'stronghold', 'fortress', 'conflux',
+                    'cove', 'factory', 'bulwark'];
 
   public $canBeHuman; // bool
   public $canBeComputer; // bool
@@ -1995,6 +2621,24 @@ class Player extends Structure {
     return $this->canBeHuman or $this->canBeComputer;
   }
 
+  protected function allTowns(Context $cx) {
+    if ($cx->isHotA()) {
+      // HotA's available factions depend on map feature level and can be lower
+      // than the parser's full enum coverage (e.g., HotA3v1 has no factory).
+      $count = isset($cx->h3m->factionTypeCount)
+        ? (int) $cx->h3m->factionTypeCount
+        : 10;
+      $count = max(1, min($count, count(static::$townss)));
+      return array_values(array_slice(static::$townss, 0, $count));
+    }
+
+    $all = array_slice(static::$townss, 0, 9);
+    if (!$cx->isOrUp('AB')) {
+      $all = array_diff($all, ['conflux']);
+    }
+    return array_values($all);
+  }
+
   protected function readH3M(Context $cx, array $options) {
     $this->unpack($cx, 'b canBeHuman/b canBeComputer/C behavior');
 
@@ -2007,13 +2651,12 @@ class Player extends Structure {
     $this->unpack($cx, 'b randomTown', ['randomTown' => ['silent' => true]]);
 
     if ($this->randomTown) {
-      $all = $this::$townss;
-      $cx->isOrUp('AB') or $all = array_diff($all, ['conflux']);
+      $all = $this->allTowns($cx);
       if (!sameMembers($this->towns, $all) and $this->towns !== []) {
         $cx->warning('$randomTown is on but $towns is custom: %s',
           join(' ', $this->towns));
       }
-      $this->towns = $this::$townss;
+      $this->towns = $all;
     }
 
     if ($this->unpack($cx, 'b hasMainTown', false)[0]) {
@@ -2066,9 +2709,11 @@ class Player extends Structure {
     }
 
     if ($this->randomTown) {
+      $all = $this->allTowns($cx);
       if (!isset($this->towns)) {
-        $this->towns = $this::$townss;
-      } elseif (!sameMembers($cx->packEnumArray($this::$townss, $this->towns, '$towns'), array_keys($this::$townss))) {
+        $this->towns = $all;
+      } elseif (!sameMembers($cx->packEnumArray($all, $this->towns, '$towns'),
+                              array_keys($all))) {
         $cx->warning('$randomTown is on but $towns is custom');
       }
     }
@@ -2694,6 +3339,9 @@ class Hero extends Structure {
   public $defense;    // int, null for default (then other 3 are also null)
   public $spellPower; // int, null for default (then other 3 are also null)
   public $knowledge;  // int, null for default (then other 3 are also null)
+  public $alwaysAddSkills; // bool if HotA level 5+, else null
+  public $cannotGainXp; // bool if HotA level 5+, else null
+  public $level; // int if HotA level 5+, else null
 
   function isCustomHero(Context $cx) {
     return isset($this->face) or
@@ -2854,6 +3502,7 @@ class Artifact extends Structure {
                    'warMachine3', 'warMachine4', 'spellBook', 'misc5'];
 
   public $artifact; // ARTRAITS.TXT index
+  public $scrollSpell; // SPTRAITS.TXT index if accompanied by scroll metadata
 
   static function readAllFromUncompressedH3M(Context $cx, array $options = []) {
     $res = [];
@@ -2866,6 +3515,10 @@ class Artifact extends Structure {
           }
         default:
           $artifact = (new static)->readUncompressedH3M($cx, $options);
+          if ($cx->isHotAFeatureLevelOrUp(5)) {
+            list(, $scrollSpell) = unpack('v', $cx->stream->read(2));
+            $artifact->scrollSpell = $scrollSpell === 0xFFFF ? null : $scrollSpell;
+          }
           if ($artifact->artifact !== $options['default']) {
             $res[$slot] = $artifact;
           }
@@ -2875,7 +3528,12 @@ class Artifact extends Structure {
     list(, $count) = unpack('v', $cx->stream->read(2));
 
     while ($count--) {
-      ($res['backpack'][] = new static)->readUncompressedH3M($cx, $options);
+      ($artifact = new static)->readUncompressedH3M($cx, $options);
+      if ($cx->isHotAFeatureLevelOrUp(5)) {
+        list(, $scrollSpell) = unpack('v', $cx->stream->read(2));
+        $artifact->scrollSpell = $scrollSpell === 0xFFFF ? null : $scrollSpell;
+      }
+      $res['backpack'][] = $artifact;
     }
 
     return $res;
@@ -2904,6 +3562,11 @@ class Artifact extends Structure {
           }
         default:
           $art->writeUncompressedH3M($cx, $options);
+          if ($cx->isHotAFeatureLevelOrUp(5)) {
+            $cx->stream->write(pack('v', isset($art->scrollSpell) ? $art->scrollSpell : 0xFFFF));
+          } elseif (isset($art->scrollSpell)) {
+            $cx->warning('$%s: supported in HotA5+', 'artifacts[].scrollSpell');
+          }
       }
     }
 
@@ -2912,6 +3575,11 @@ class Artifact extends Structure {
 
     foreach ($artifacts['backpack'] as $art) {
       $art->writeUncompressedH3M($cx, $options);
+      if ($cx->isHotAFeatureLevelOrUp(5)) {
+        $cx->stream->write(pack('v', isset($art->scrollSpell) ? $art->scrollSpell : 0xFFFF));
+      } elseif (isset($art->scrollSpell)) {
+        $cx->warning('$%s: supported in HotA5+', 'artifacts[].scrollSpell');
+      }
     }
 
     if (array_diff_key($artifacts, array_flip(array_merge(static::$slots, ['backpack'])))) {
@@ -2933,7 +3601,8 @@ class Artifact extends Structure {
 class Tile extends Structure {
   // HotA: 10 => highland, 11 => wasteland.
   static $terrains = ['dirt', 'desert', 'grass', 'snow', 'swamp', 'rough',
-                      'subterranean', 'lava', 'water', 'rock'];
+                      'subterranean', 'lava', 'water', 'rock',
+                      'highland', 'wasteland'];
   static $rivers = [null, 'clear', 'icy', 'muddy', 'lava'];
   static $roads = [null, 'dirt', 'gravel', 'cobblestone'];
   static $flagss = ['terrainFlipX', 'terrainFlipY', 'riverFlipX',
@@ -2988,7 +3657,8 @@ class Tile extends Structure {
 
 class MapObject extends Structure {
   static $allowedLandscapess = ['dirt', 'desert', 'grass', 'snow', 'swamp',
-                                'rock', 'underground', 'lava', 'water'];
+                                'rough', 'subterranean', 'lava', 'water',
+                                'rock', 'highland', 'wasteland'];
   static $landscapeGroupss = 'HeroWO\\H3M\\MapObject::$allowedLandscapess';
   static $groups = ['terrain', 'town', 'monster', 'hero', 'artifact',
                     'treasure'];
@@ -3088,7 +3758,10 @@ class MapObject extends Structure {
     $this->passability = static::unpackPassability($this->passability, true);
     $this->actionability = static::unpackPassability($this->actionability, false);
 
-    $this->unpack($cx, 'V class/V subclass/C group/b ground/z 16');
+    // Newer HotA maps use additional object groups unknown to legacy enums.
+    $this->unpack($cx, 'V class/V subclass/C group/b ground/z 16', [
+      'group' => ['silent' => true],
+    ]);
   }
 
   protected function checkFlags(Context $cx, array $passability,
@@ -3106,7 +3779,7 @@ class MapObject extends Structure {
       $cx->warning('$%s: none enabled', 'allowedLandscapes');
     }
 
-    if ($this->landscapeGroups === []) {
+    if (!$cx->isHotA() and $this->landscapeGroups === []) {
       $cx->warning('$%s: none enabled', 'landscapeGroups');
     }
   }
@@ -3123,7 +3796,9 @@ class MapObject extends Structure {
       'actionability' => ['value' => $actionability],
     ]);
 
-    $this->pack($cx, 'V class/V subclass/C group/b? ground/z 16');
+    $this->pack($cx, 'V class/V subclass/C group/b? ground/z 16', [
+      'group' => ['silent' => true],
+    ]);
   }
 
   function readDetailsFromUncompressedH3M(Context $cx) {
@@ -3542,7 +4217,12 @@ class Quest_Artifacts extends Quest {
     list($count) = $this->unpack($cx, 'C count', false);
 
     while ($count--) {
-      ($this->artifacts[] = new Artifact)->readUncompressedH3M($cx);
+      ($artifact = new Artifact)->readUncompressedH3M($cx);
+      if ($cx->isHotAFeatureLevelOrUp(5)) {
+        list($scrollSpell) = $this->unpack($cx, 'v scrollSpell', false);
+        $artifact->scrollSpell = $scrollSpell === 0xFFFF ? null : $scrollSpell;
+      }
+      $this->artifacts[] = $artifact;
     }
   }
 
@@ -3560,6 +4240,14 @@ class Quest_Artifacts extends Quest {
 
     foreach ($this->artifacts as $art) {
       $art->writeUncompressedH3M($cx);
+      if ($cx->isHotAFeatureLevelOrUp(5)) {
+        $this->pack($cx, 'v scrollSpell', [
+          'scrollSpell' => ['value' =>
+            isset($art->scrollSpell) ? $art->scrollSpell : 0xFFFF],
+        ]);
+      } elseif (isset($art->scrollSpell)) {
+        $cx->warning('$%s: supported in HotA5+', 'artifacts[].scrollSpell');
+      }
     }
   }
 }
@@ -3585,18 +4273,19 @@ class Quest_BeHeroClass extends HotaQuest {
                       'wizard', 'demoniac', 'heretic', 'deathKnight',
                       'necromancer', 'overlord', 'warlock', 'barbarian',
                       'battleMage', 'beastmaster', 'witch', 'planeswalker',
-                      'elementalist', 'captain', 'navigator'];
+                      'elementalist', 'captain', 'navigator',
+                      'hotaClass20', 'hotaClass21', 'hotaClass22', 'hotaClass23'];
 
   public $classes; // array of enabled 'knight'
 
   protected function readH3M(Context $cx, array $options) {
     parent::readH3M($cx, $options);
     list($count) = $this->unpack($cx, 'V count', false);
-    if ($count !== count(static::$classess)) {
+    if ($count < count(static::$classess)) {
       $cx->warning('$%s: expected %d, got %d',
         'count', count(static::$classess), $count);
     }
-    $this->unpack('Bk'.static::bitfieldLength($count).' classes');
+    $this->unpack($cx, 'Bk'.static::bitfieldLength($count).' classes');
   }
 
   protected function writeH3M(Context $cx, array $options) {
@@ -3620,13 +4309,63 @@ class Quest_AfterDate extends HotaQuest {
     $this->pack($cx, 'V date');
   }
 }
+class Quest_OnDifficulty extends HotaQuest {
+  const SUBTYPE = 2;
+
+  public $difficultyMask; // int bitmask 1..31
+
+  protected function readH3M(Context $cx, array $options) {
+    parent::readH3M($cx, $options);
+    $this->unpack($cx, 'V difficultyMask');
+  }
+
+  protected function checkFlags(Context $cx) {
+    parent::checkFlags($cx);
+    if ($this->difficultyMask <= 0 or $this->difficultyMask >= 32) {
+      $cx->warning('$%s: expected 1..31, got %d',
+        'difficultyMask', $this->difficultyMask);
+    }
+  }
+
+  protected function writeH3M(Context $cx, array $options) {
+    parent::writeH3M($cx, $options);
+    $this->pack($cx, 'V difficultyMask');
+  }
+}
+class Quest_Scripted extends HotaQuest {
+  const SUBTYPE = 3;
+
+  public $scriptID; // int
+  public $scriptFlag; // bool
+
+  protected function readH3M(Context $cx, array $options) {
+    parent::readH3M($cx, $options);
+    $this->unpack($cx, 'V scriptID/b scriptFlag');
+  }
+
+  protected function writeH3M(Context $cx, array $options) {
+    parent::writeH3M($cx, $options);
+    $this->pack($cx, 'V scriptID/b scriptFlag');
+  }
+}
 Structure::$factories['quest']['hota'] = [
   'if' => function (object $options, Context $cx) {
     return $options->type === Quest_BeHeroClass::TYPE and $cx->isHotA();
   },
-  'classes' => [Quest_BeHeroClass::class, Quest_AfterDate::class],
+  'classes' => [
+    Quest_BeHeroClass::class,
+    Quest_AfterDate::class,
+    Quest_OnDifficulty::class,
+    Quest_Scripted::class,
+  ],
   'class' => function (Context $cx, array $entry) {
-    return $entry['classes'][$cx->unpack('V type')['type']['value']];
+    $subType = $cx->unpack('V type')['type']['value'];
+    if (!isset($entry['classes'][$subType])) {
+      $cx->warning('$%s: unsupported value %d (using subtype 0 parser)',
+        'subType', $subType);
+      $subType = 0;
+    }
+    return $entry['classes'][$subType];
   },
 ];
 
@@ -3650,6 +4389,13 @@ class ObjectDetails_PandoraBox extends ObjectDetails {
   public $artifacts; // array of Artifact, null
   public $spells; // array of SPTRAITS.TXT indexes, null
   public $creatures; // hash of slot => Creature (without gaps), null
+  public $movementMode; // int if HotA5+, else null
+  public $movementAmount; // int if HotA5+, else null
+  public $allowedDifficultiesMask; // int if HotA6+, else null
+  public $usesEventSystem; // bool if HotA9+, else null
+  public $eventID; // int if usesEventSystem, else null
+  public $synchronizeObjects; // bool if usesEventSystem, else null
+  public $pandoraUnknownByte; // int if HotA5+ and class=6, else null
 
   protected function readH3M(Context $cx, array $options) {
     parent::readH3M($cx, $options);
@@ -3665,9 +4411,14 @@ class ObjectDetails_PandoraBox extends ObjectDetails {
 
     list($count) = $this->unpack($cx, 'C artifactCount', false);
     while ($count--) {
-      ($this->artifacts[] = new Artifact)->readUncompressedH3M($cx, [
+      ($artifact = new Artifact)->readUncompressedH3M($cx, [
         'size' => $cx->isOrUp('AB') ? 'v' : 'C',
       ]);
+      if ($cx->isHotAFeatureLevelOrUp(5)) {
+        list($scrollSpell) = $this->unpack($cx, 'v scrollSpell', false);
+        $artifact->scrollSpell = $scrollSpell === 0xFFFF ? null : $scrollSpell;
+      }
+      $this->artifacts[] = $artifact;
     }
 
     list($count) = $this->unpack($cx, 'C spellCount', false);
@@ -3679,6 +4430,13 @@ class ObjectDetails_PandoraBox extends ObjectDetails {
     $this->creatures = Creature::readAllFromUncompressedH3M($count, $cx);
 
     $this->unpack($cx, 'z 8');
+
+    if ($options['options']->class === 6) {
+      if ($cx->isHotAFeatureLevelOrUp(5)) {
+        $this->unpack($cx, 'C pandoraUnknownByte');
+      }
+      $this->readHotaBoxContent($cx);
+    }
 
     foreach (publicProperties($this) as $prop => $value) {
       if ((new \ReflectionProperty($this, $prop))->class === static::class and
@@ -3706,6 +4464,14 @@ class ObjectDetails_PandoraBox extends ObjectDetails {
       $art->writeUncompressedH3M($cx, [
         'size' => $cx->isOrUp('AB') ? 'v' : 'C',
       ]);
+      if ($cx->isHotAFeatureLevelOrUp(5)) {
+        $this->pack($cx, 'v scrollSpell', [
+          'scrollSpell' => ['value' =>
+            isset($art->scrollSpell) ? $art->scrollSpell : 0xFFFF],
+        ]);
+      } elseif (isset($art->scrollSpell)) {
+        $cx->warning('$%s: supported in HotA5+', 'artifacts[].scrollSpell');
+      }
     }
 
     $this->pack($cx, 'C spellCount', count($this->spells ?: []));
@@ -3721,6 +4487,63 @@ class ObjectDetails_PandoraBox extends ObjectDetails {
     }
 
     $this->pack($cx, 'z 8');
+
+    if ($options['parent']->class === 6) {
+      if ($cx->isHotAFeatureLevelOrUp(5)) {
+        $this->pack($cx, 'C pandoraUnknownByte', [
+          'pandoraUnknownByte' => ['value' =>
+            isset($this->pandoraUnknownByte) ? $this->pandoraUnknownByte : 0],
+        ]);
+      }
+      $this->writeHotaBoxContent($cx);
+    }
+  }
+
+  protected function readHotaBoxContent(Context $cx) {
+    if ($cx->isHotAFeatureLevelOrUp(5)) {
+      $this->unpack($cx, 'V movementMode/V movementAmount');
+    }
+
+    if ($cx->isHotAFeatureLevelOrUp(6)) {
+      $this->unpack($cx, 'V allowedDifficultiesMask');
+    }
+
+    if ($cx->isHotAFeatureLevelOrUp(9)) {
+      $this->unpack($cx, 'b usesEventSystem');
+      if ($this->usesEventSystem) {
+        $this->unpack($cx, 'V eventID/b synchronizeObjects');
+      }
+    }
+  }
+
+  protected function writeHotaBoxContent(Context $cx) {
+    if ($cx->isHotAFeatureLevelOrUp(5)) {
+      $this->pack($cx, 'V movementMode/V movementAmount', [
+        'movementMode' => ['value' =>
+          isset($this->movementMode) ? $this->movementMode : 0],
+        'movementAmount' => ['value' =>
+          isset($this->movementAmount) ? $this->movementAmount : 0],
+      ]);
+    }
+
+    if ($cx->isHotAFeatureLevelOrUp(6)) {
+      $this->pack($cx, 'V allowedDifficultiesMask', [
+        'allowedDifficultiesMask' => ['value' =>
+          isset($this->allowedDifficultiesMask) ? $this->allowedDifficultiesMask : 31],
+      ]);
+    }
+
+    if ($cx->isHotAFeatureLevelOrUp(9)) {
+      $this->pack($cx, 'b usesEventSystem', (bool) $this->usesEventSystem);
+      if ($this->usesEventSystem) {
+        $this->pack($cx, 'V eventID/b synchronizeObjects', [
+          'eventID' => ['value' =>
+            isset($this->eventID) ? $this->eventID : 0],
+          'synchronizeObjects' => ['value' =>
+            isset($this->synchronizeObjects) ? $this->synchronizeObjects : false],
+        ]);
+      }
+    }
   }
 }
 Structure::$factories['objectDetails']['pandoraBox'] = [
@@ -3767,11 +4590,12 @@ class ObjectDetails_Event extends ObjectDetails_PandoraBox {
     parent::readH3M($cx, $options);
     $this->unpack($cx, 'Bk1 players/b applyToComputer/b removeAfterVisit/z 4');
     $cx->isHotAv3() and $this->unpack($cx, 'b applyToHuman');
+    $this->readHotaBoxContent($cx);
     $this->checkFlags($cx);
   }
 
   protected function checkFlags(Context $cx) {
-    if ($this->players === []) {
+    if ($this->players === [] and !$cx->isHotA()) {
       $cx->warning('$%s: none enabled', 'players');
     }
   }
@@ -3781,7 +4605,8 @@ class ObjectDetails_Event extends ObjectDetails_PandoraBox {
     $this->checkFlags($cx);
     $this->pack($cx, 'Bk1 players/b applyToComputer/b removeAfterVisit/z 4',
       ['players' => ['value' => isset($this->players) ? $this->players : H3M::$playerss]]);
-    $cx->isHotAv3() and $this->pack('b applyToHuman');
+    $cx->isHotAv3() and $this->pack($cx, 'b applyToHuman');
+    $this->writeHotaBoxContent($cx);
   }
 }
 Structure::$factories['objectDetails']['event'] = [
@@ -3911,10 +4736,21 @@ class ObjectDetails_AbandonedMine extends ObjectDetails {
   // 3 chooses it when the game starts. If you save a game, defeat Troglodytes,
   // load, defeat, etc. you will always get the same type of mine.
   public $potentialResources;   // array of 'wood', int unknown resources that this mine may transform to; on write, null = all but 'wood'
+  public $hasCustomGuards; // bool if HotA5+, else null
+  public $guardCreature; // int if hasCustomGuards, else null
+  public $guardMinAmount; // int if hasCustomGuards, else null
+  public $guardMaxAmount; // int if hasCustomGuards, else null
 
   protected function readH3M(Context $cx, array $options) {
     parent::readH3M($cx, $options);
     $this->unpack($cx, 'Bk4 potentialResources');
+
+    if ($cx->isHotAFeatureLevelOrUp(5)) {
+      // HotA5 stores three dwords after the flag even when custom guards are
+      // disabled (often as non-zero defaults).
+      $this->unpack($cx, 'b hasCustomGuards/V guardCreature/V guardMinAmount/V guardMaxAmount');
+    }
+
     $this->checkFlags($cx);
   }
 
@@ -3930,6 +4766,24 @@ class ObjectDetails_AbandonedMine extends ObjectDetails {
     $res = $this->potentialResources;
     $this->pack($cx, 'Bk4 potentialResources', $res ?:
       array_diff(VictoryCondition_AccumulateResources::$resources, ['wood']));
+
+    if ($cx->isHotAFeatureLevelOrUp(5)) {
+      $hasCustomGuards = isset($this->hasCustomGuards)
+        ? $this->hasCustomGuards
+        : (isset($this->guardCreature) || isset($this->guardMinAmount) || isset($this->guardMaxAmount));
+      $this->pack($cx, 'b hasCustomGuards/V guardCreature/V guardMinAmount/V guardMaxAmount', [
+        'hasCustomGuards' => ['value' => $hasCustomGuards],
+        'guardCreature' => ['value' =>
+          isset($this->guardCreature) ? $this->guardCreature : 0],
+        'guardMinAmount' => ['value' =>
+          isset($this->guardMinAmount) ? $this->guardMinAmount : 0],
+        'guardMaxAmount' => ['value' =>
+          isset($this->guardMaxAmount) ? $this->guardMaxAmount : 0],
+      ]);
+    } elseif (isset($this->hasCustomGuards) || isset($this->guardCreature) ||
+              isset($this->guardMinAmount) || isset($this->guardMaxAmount)) {
+      $cx->warning('$%s: supported in HotA5+', 'hasCustomGuards/guard*');
+    }
   }
 }
 Structure::$factories['objectDetails']['abandonedMine'] = [
@@ -3940,6 +4794,91 @@ Structure::$factories['objectDetails']['abandonedMine'] = [
   'classes' => [ObjectDetails_AbandonedMine::class],
 ];
 
+// HotA5+ extends several pickable reward objects with two extra dwords.
+class ObjectDetails_Hota5RewardWithArtifact extends ObjectDetails {
+  // VCMI Obj enum values.
+  static $artifactRewardIndexByClass = [
+    22 => 1,   // CORPSE
+    82 => 2,   // SEA_CHEST
+    86 => 0,   // SHIPWRECK_SURVIVOR
+    101 => 3,  // TREASURE_CHEST
+    108 => 0,  // WARRIORS_TOMB
+  ];
+
+  public $hota5Content; // int if HotA5+ and not random/default, else null
+  public $hota5Data; // int raw payload dword (artifact or garbage)
+
+  public $artifactRewardIndex; // int determined by MapObject->$class
+
+  protected function readH3M(Context $cx, array $options) {
+    parent::readH3M($cx, $options);
+
+    $this->artifactRewardIndex =
+      static::$artifactRewardIndexByClass[$options['options']->class];
+
+    if ($cx->isHotAFeatureLevelOrUp(5)) {
+      $this->unpack($cx, 'V hota5Content/V hota5Data');
+      $this->hota5Content === 0xFFFFFFFF and $this->hota5Content = null;
+    }
+  }
+
+  protected function writeH3M(Context $cx, array $options) {
+    parent::writeH3M($cx, $options);
+
+    $this->artifactRewardIndex =
+      static::$artifactRewardIndexByClass[$options['parent']->class];
+
+    if ($cx->isHotAFeatureLevelOrUp(5)) {
+      $this->pack($cx, 'V hota5Content/V hota5Data', [
+        'hota5Content' => ['value' =>
+          $this->packDefault($cx, 'hota5Content', 0xFFFFFFFF)],
+        'hota5Data' => ['value' =>
+          $this->packDefault($cx, 'hota5Data', 0xFFFFFFFF)],
+      ]);
+    } elseif (isset($this->hota5Content) or isset($this->hota5Data)) {
+      $cx->warning('$%s: supported in HotA5+', 'hota5Content/hota5Data');
+    }
+  }
+}
+Structure::$factories['objectDetails']['hota5RewardWithArtifact'] = [
+  'if' => function (object $options) {
+    return isset(ObjectDetails_Hota5RewardWithArtifact::$artifactRewardIndexByClass[$options->class]);
+  },
+  'classes' => [ObjectDetails_Hota5RewardWithArtifact::class],
+];
+
+class ObjectDetails_Hota9TrapperLodge extends ObjectDetails {
+  public $hota9Content; // int (-1 random, 0 gold, 1 creatures)
+  public $hota9GoldAmount; // int
+  public $hota9CreatureAmount; // int
+  public $hota9CreatureType; // int (32-bit creature identifier)
+
+  static function factoryIf(object $options, Context $cx) {
+    return $cx->isHotAFeatureLevelOrUp(9) and
+           $options->class === 144 and
+           $options->subclass === 12;
+  }
+
+  protected function readH3M(Context $cx, array $options) {
+    parent::readH3M($cx, $options);
+    $this->unpack($cx, 'S hota9Content/S hota9GoldAmount/S hota9CreatureAmount/V hota9CreatureType');
+  }
+
+  protected function writeH3M(Context $cx, array $options) {
+    parent::writeH3M($cx, $options);
+    if ($cx->isHotAFeatureLevelOrUp(9)) {
+      $this->pack($cx, 'S hota9Content/S hota9GoldAmount/S hota9CreatureAmount/V hota9CreatureType');
+    } elseif (isset($this->hota9Content) or isset($this->hota9GoldAmount) or
+              isset($this->hota9CreatureAmount) or isset($this->hota9CreatureType)) {
+      $cx->warning('$%s: supported in HotA9+', 'hota9Content/*');
+    }
+  }
+}
+Structure::$factories['objectDetails']['hota9TrapperLodge'] = [
+  'if' => [ObjectDetails_Hota9TrapperLodge::class, 'factoryIf'],
+  'classes' => [ObjectDetails_Hota9TrapperLodge::class],
+];
+
 class ObjectDetails_None extends ObjectDetails {
   // Read by factory(). Never written.
 }
@@ -3947,20 +4886,25 @@ Structure::$factories['objectDetails']['none'] = [
   'if' => function (object $options, Context $cx) {
     static $classes = [
       8, 124, 21, 46, 125, 176, 175, 222, 224, 225, 226, 227, 228, 229, 231,
-      223, 230, 139, 141, 142, 144, 145, 146, 0, 40, 114, 115, 116, 117, 118,
+      223, 230, 139, 140, 141, 142, 144, 145, 146, 0, 40, 114, 115, 116, 117, 118,
       119, 120, 121, 122, 123, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135,
       136, 137, 138, 143, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156, 157,
       158, 159, 160, 161, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174, 177,
       178, 179, 180, 181, 182, 183, 184, 185, 186, 187, 188, 189, 190, 191, 192,
       193, 194, 195, 196, 197, 198, 199, 200, 201, 202, 203, 204, 205, 206, 207,
-      208, 209, 210, 211, 2, 3, 4, 7, 13, 11, 14, 15, 22, 23, 27, 28, 30, 31,
+      208, 209, 210, 211, 2, 3, 4, 13, 11, 14, 15, 23, 27, 28, 30, 31,
       32, 35, 37, 38, 39, 41, 47, 48, 49, 51, 52, 55, 56, 57, 58, 60, 61, 64, 9,
-      10, 78, 80, 92, 94, 95, 96, 97, 99, 100, 102, 104, 105, 106, 107, 108,
-      109, 110, 111, 112, 50, 1, 221, 63, 212, 213, 43, 44, 12, 29, 82, 86, 101,
+      10, 78, 80, 92, 94, 95, 96, 97, 99, 100, 105, 106, 107,
+      109, 110, 111, 112, 50, 1, 221, 63, 212, 213, 43, 44,
       45, 103,
     ];
     return in_array($options->class, $classes) and
-           !ObjectDetails_QuestGuard::factoryIf($options, $cx);
+           !ObjectDetails_QuestGuard::factoryIf($options, $cx) and
+           !ObjectDetails_Hota5RewardWithGarbage::factoryIf($options) and
+           !ObjectDetails_Hota5RewardPayload14::factoryIf($options) and
+           !ObjectDetails_Hota5GraveReward::factoryIf($options) and
+           !ObjectDetails_Hota9TrapperLodge::factoryIf($options, $cx) and
+           !ObjectDetails_University::factoryIf($options);
   },
   'classes' => [ObjectDetails_None::class],
 ];
@@ -4019,7 +4963,12 @@ class ObjectDetails_Town extends ObjectDetails {
 
   static $disabledBuildingss = 'HeroWO\\H3M\\ObjectDetails_Town::$builts';
   // HotA: 8 => different from Player 1's alignment, ..., 15 => ...from Player 8's.
-  static $randomTypes = 'HeroWO\\H3M\\H3M::$playerss';
+  static $randomTypes = [
+    'red', 'blue', 'tan', 'green', 'orange', 'purple', 'teal', 'pink',
+    'differentFromRed', 'differentFromBlue', 'differentFromTan',
+    'differentFromGreen', 'differentFromOrange', 'differentFromPurple',
+    'differentFromTeal', 'differentFromPink',
+  ];
 
   public $objectID; // int
   public $owner; // null if unowned, str if known, else int
@@ -4031,6 +4980,7 @@ class ObjectDetails_Town extends ObjectDetails {
   public $existingSpells = []; // array of enabled SPTRAITS.TXT index
   public $impossibleSpells; // array of enabled SPTRAITS.TXT index; on write, null = []
   public $spellResearch; // bool if HotA, else null
+  public $specialBuildings = []; // array of int (0/1/2) if HotA level 5+, else []
   public $events = []; // array of TownEvent
   public $randomType; // null if regular town, null if random and, after game starts, must equal $owner or be randomized if unowned, str if random and must match that player's alignment, else int if unknown player
 
@@ -4065,6 +5015,17 @@ class ObjectDetails_Town extends ObjectDetails {
 
     $this->unpack($cx, 'Bk9 impossibleSpells');
     $cx->isHotA() and $this->unpack($cx, 'b spellResearch');
+
+    if ($cx->isHotAFeatureLevelOrUp(5)) {
+      list($count) = $this->unpack($cx, 'V specialBuildingsSize', false);
+      $values = $count ? unpack('c*', $cx->stream->read($count)) : [];
+      $this->specialBuildings = array_values($values);
+      foreach ($this->specialBuildings as $i => $value) {
+        if ($value < 0 or $value > 2) {
+          $cx->warning('$specialBuildings[%d]: expected 0..2, got %d', $i, $value);
+        }
+      }
+    }
 
     list($count) = $this->unpack($cx, 'V eventCount', false);
     while ($count--) {
@@ -4117,6 +5078,26 @@ class ObjectDetails_Town extends ObjectDetails {
     $this->pack($cx, 'Bk9? impossibleSpells');
     $cx->isHotA() and $this->pack($cx, 'b spellResearch');
 
+    if ($cx->isHotAFeatureLevelOrUp(5)) {
+      $values = array_values(isset($this->specialBuildings) ? $this->specialBuildings : []);
+      $this->pack($cx, 'V specialBuildingsSize', count($values));
+      if ($values) {
+        $sanitized = [];
+        foreach ($values as $i => $value) {
+          if (!is_int($value) and !is_float($value)) {
+            $cx->warning('$specialBuildings[%d]: expected int, got %s', $i, gettype($value));
+            $value = 0;
+          }
+          if ($value < 0 or $value > 2) {
+            $cx->warning('$specialBuildings[%d]: expected 0..2, got %d', $i, $value);
+            $value = max(0, min(2, $value));
+          }
+          $sanitized[] = (int) $value;
+        }
+        $cx->stream->write(pack('c*', ...$sanitized));
+      }
+    }
+
     $this->pack($cx, 'V eventCount', count($this->events));
     foreach ($this->events as $event) {
       $event->writeUncompressedH3M($cx);
@@ -4158,6 +5139,10 @@ class Event extends Structure {
   public $applyToComputer; // bool
   public $firstDay; // int 0-based
   public $repeatDay; // int 1+, null to not repeat
+  public $affectedDifficulties; // int bitmask (1..31) if HotA level 7+, else null
+  public $usesEventSystem; // bool if HotA level 9+, else null
+  public $eventID; // int if usesEventSystem and HotA level 9+, else null
+  public $synchronizeObjects; // bool if usesEventSystem and HotA level 9+, else null
 
   protected function readH3M(Context $cx, array $options) {
     $this->readString($cx, 'name');
@@ -4165,14 +5150,29 @@ class Event extends Structure {
     ($this->resources = new Resources)->readUncompressedH3M($cx, ['size' => 'S']);
     $this->unpack($cx, 'Bk1 players');
     $cx->isOrUp('SoD') and $this->unpack($cx, 'b applyToHuman');
-    $this->unpack($cx, 'b applyToComputer/v firstDay/C repeatDay/z 17');
+    $this->unpack($cx, 'b applyToComputer/v firstDay/v repeatDay/z 16');
+
+    if ($cx->isHotAFeatureLevelOrUp(7)) {
+      $this->unpack($cx, 'S affectedDifficulties');
+      if ($this->affectedDifficulties <= 0 or $this->affectedDifficulties >= 32) {
+        $cx->warning('$%s: expected 1..31, got %d',
+          'affectedDifficulties', $this->affectedDifficulties);
+      }
+    }
+
+    if ($cx->isHotAFeatureLevelOrUp(9)) {
+      $this->unpack($cx, 'b usesEventSystem');
+      if ($this->usesEventSystem) {
+        $this->unpack($cx, 'S eventID/b synchronizeObjects');
+      }
+    }
 
     $this->repeatDay or $this->repeatDay = null;
     $this->checkFlags($cx);
   }
 
   protected function checkFlags(Context $cx) {
-    if ($this->players === []) {
+    if ($this->players === [] and !$cx->isHotA()) {
       $cx->warning('$%s: none enabled', 'players');
     }
   }
@@ -4192,18 +5192,54 @@ class Event extends Structure {
     if ($this->repeatDay === 0) {
       $cx->warning('$%s: 0 taken as "no repeat"', 'repeatDay');
     }
-    $this->pack($cx, 'b applyToComputer/v firstDay/C? repeatDay/z 17');
+    $this->pack($cx, 'b applyToComputer/v firstDay/v? repeatDay/z 16');
+
+    if ($cx->isHotAFeatureLevelOrUp(7)) {
+      $this->pack($cx, 'S affectedDifficulties', [
+        'affectedDifficulties' => ['value' =>
+          isset($this->affectedDifficulties) ? $this->affectedDifficulties : 31],
+      ]);
+    }
+
+    if ($cx->isHotAFeatureLevelOrUp(9)) {
+      $this->pack($cx, 'b usesEventSystem', [
+        'usesEventSystem' => ['value' =>
+          isset($this->usesEventSystem) ? $this->usesEventSystem : false],
+      ]);
+      if ($this->usesEventSystem) {
+        $this->pack($cx, 'S eventID/b synchronizeObjects', [
+          'eventID' => ['value' => isset($this->eventID) ? $this->eventID : 0],
+          'synchronizeObjects' => ['value' =>
+            isset($this->synchronizeObjects) ? $this->synchronizeObjects : false],
+        ]);
+      }
+    }
   }
 }
 
 class TownEvent extends Event {
   static $builds = 'HeroWO\\H3M\\ObjectDetails_Town::$builts';
 
+  public $growth8; // int if HotA level 5+, else null
+  public $hotaSpecialAmount; // int if HotA level 5+, else null
+  public $hotaSpecialMaskA; // int if HotA level 5+, else null
+  public $hotaSpecialMaskB; // int if HotA level 5+, else null
+  public $neutralAffected; // bool if HotA level 7+, else null
   public $build; // array in ObjectDetails_Town->$built format; on write, null = []
   public $growth; // hash of dwelling level (0-6) => int non-0 bonus; on write, null = all 0
 
   protected function readH3M(Context $cx, array $options) {
     parent::readH3M($cx, $options);
+
+    if ($cx->isHotAFeatureLevelOrUp(5)) {
+      $this->unpack($cx,
+        'S growth8/S hotaSpecialAmount/S hotaSpecialMaskA/s hotaSpecialMaskB');
+    }
+
+    if ($cx->isHotAFeatureLevelOrUp(7)) {
+      $this->unpack($cx, 'b neutralAffected');
+    }
+
     $this->unpack($cx, 'Bk6 build');
     $this->growth = new Hash(array_filter($this->unpack($cx,
       'v growth1/v growth2/v growth3/v growth4/v growth5/v growth6/v growth7', false)));
@@ -4212,13 +5248,34 @@ class TownEvent extends Event {
 
   protected function writeH3M(Context $cx, array $options) {
     parent::writeH3M($cx, $options);
+
+    if ($cx->isHotAFeatureLevelOrUp(5)) {
+      $this->pack($cx,
+        'S growth8/S hotaSpecialAmount/S hotaSpecialMaskA/s hotaSpecialMaskB', [
+          'growth8' => ['value' => isset($this->growth8) ? $this->growth8 : 0],
+          'hotaSpecialAmount' => ['value' =>
+            isset($this->hotaSpecialAmount) ? $this->hotaSpecialAmount : 44],
+          'hotaSpecialMaskA' => ['value' =>
+            isset($this->hotaSpecialMaskA) ? $this->hotaSpecialMaskA : 0],
+          'hotaSpecialMaskB' => ['value' =>
+            isset($this->hotaSpecialMaskB) ? $this->hotaSpecialMaskB : 0],
+        ]);
+    }
+
+    if ($cx->isHotAFeatureLevelOrUp(7)) {
+      $this->pack($cx, 'b neutralAffected', [
+        'neutralAffected' => ['value' =>
+          isset($this->neutralAffected) ? $this->neutralAffected : false],
+      ]);
+    }
+
     $this->pack($cx, 'Bk6? build');
     $growth = $this->growth;
     for ($i = 0; $i < 7; $i++) {
       $this->pack($cx, 'v growth'.($i + 1), isset($growth[$i]) ? $growth[$i] : 0);
     }
     if ($growth and $growth->nextKey() > $i) {
-      $pack->warning('$%s: extraneous members', 'growth');
+      $cx->warning('$%s: extraneous members', 'growth');
     }
     $this->pack($cx, 'z 4');
   }
@@ -4422,6 +5479,13 @@ class ObjectDetails_Hero extends ObjectDetails {
     }
 
     $this->unpack($cx, 'z 16');
+
+    if ($cx->isHotAFeatureLevelOrUp(5)) {
+      $this->unpack($cx, 'b alwaysAddSkills/b cannotGainXp/S level');
+      $this->level <= 0 and
+        $cx->warning('$%s: expected > 0, got %d', 'level', $this->level);
+    }
+
     $this->checkFlags($cx);
   }
 
@@ -4536,6 +5600,17 @@ class ObjectDetails_Hero extends ObjectDetails {
     }
 
     $this->pack($cx, 'z 16');
+
+    if ($cx->isHotAFeatureLevelOrUp(5)) {
+      $this->pack($cx, 'b alwaysAddSkills/b cannotGainXp/S level', [
+        'alwaysAddSkills' => ['value' =>
+          isset($this->alwaysAddSkills) ? $this->alwaysAddSkills : true],
+        'cannotGainXp' => ['value' =>
+          isset($this->cannotGainXp) ? $this->cannotGainXp : false],
+        'level' => ['value' =>
+          isset($this->level) ? $this->level : 1],
+      ]);
+    }
   }
 }
 Structure::$factories['objectDetails']['hero'] = [
@@ -4548,7 +5623,7 @@ Structure::$factories['objectDetails']['hero'] = [
 // In HotA, monsters are not 2x2 but 3x2 with the actionable spot of $x - 1.
 class ObjectDetails_Monster extends ObjectDetails {
   static $dispositions = ['compliant', 'friendly', 'aggressive', 'hostile',
-                          'savage'];
+                          'savage', 'hota5'];
   static $levels = [72, 73, 74, 75, 162, 163, 164];
 
   public $objectID; // int
@@ -4564,6 +5639,8 @@ class ObjectDetails_Monster extends ObjectDetails {
   public $joinPercentage; // int if HotA, else null
   public $upgradedStack; // int if HotA and is set, else null
   public $splitStack; // int if HotA and is set, else null
+  public $sizeByValue; // bool if HotA5+, else null
+  public $targetValue; // int if HotA5+, else null
 
   // These are determined by MapObject->$class.
   public $creature; // CRTRAITS.txt index, null if random
@@ -4593,6 +5670,10 @@ class ObjectDetails_Monster extends ObjectDetails {
       $this->exactAggression === 0xFFFFFFFF and $this->exactAggression = null;
       $this->upgradedStack === 0xFFFFFFFF and $this->upgradedStack = null;
       $this->splitStack === 0xFFFFFFFF and $this->splitStack = null;
+    }
+
+    if ($cx->isHotAFeatureLevelOrUp(5)) {
+      $this->unpack($cx, 'b sizeByValue/V targetValue');
     }
 
     if ($options['options']->class === 54) {
@@ -4632,6 +5713,15 @@ class ObjectDetails_Monster extends ObjectDetails {
         'exactAggression' => ['value' => $this->packDefault($cx, 'exactAggression', 0xFFFFFFFF)],
         'upgradedStack' => ['value' => $this->packDefault($cx, 'upgradedStack', 0xFFFFFFFF)],
         'splitStack' => ['value' => $this->packDefault($cx, 'splitStack', 0xFFFFFFFF)],
+      ]);
+    }
+
+    if ($cx->isHotAFeatureLevelOrUp(5)) {
+      $this->pack($cx, 'b sizeByValue/V targetValue', [
+        'sizeByValue' => ['value' =>
+          isset($this->sizeByValue) ? $this->sizeByValue : false],
+        'targetValue' => ['value' =>
+          isset($this->targetValue) ? $this->targetValue : 0],
       ]);
     }
 
@@ -4680,9 +5770,16 @@ abstract class GuardedObjectDetails extends ObjectDetails {
 // None: show artifact-specific message with the icon, ok button.
 class ObjectDetails_Artifact extends GuardedObjectDetails {
   public $artifact; // ARTRAITS.TXT index, determined by MapObject->$class, null random
+  public $pickupMode; // int if HotA5+, else null
+  public $pickupFlags; // int if HotA5+, else null
 
   protected function readH3M(Context $cx, array $options) {
     parent::readH3M($cx, $options);
+
+    if ($cx->isHotAFeatureLevelOrUp(5)) {
+      $this->unpack($cx, 'V pickupMode/C pickupFlags');
+    }
+
     if ($options['options']->class === 5) {
       $this->artifact = $options['options']->subclass;
     }
@@ -4690,6 +5787,15 @@ class ObjectDetails_Artifact extends GuardedObjectDetails {
 
   protected function writeH3M(Context $cx, array $options) {
     parent::writeH3M($cx, $options);
+
+    if ($cx->isHotAFeatureLevelOrUp(5)) {
+      $this->pack($cx, 'V pickupMode/C pickupFlags', [
+        'pickupMode' => ['value' =>
+          isset($this->pickupMode) ? $this->pickupMode : 0],
+        'pickupFlags' => ['value' =>
+          isset($this->pickupFlags) ? $this->pickupFlags : 0],
+      ]);
+    }
 
     if (isset($this->artifact)) {
       if ($options['parent']->class !== 5) {
@@ -4848,6 +5954,237 @@ Structure::$factories['objectDetails']['witchHut'] = [
   'classes' => [ObjectDetails_WitchHut::class],
 ];
 
+class ObjectDetails_University extends ObjectDetails {
+  public $customized; // int if HotA5+, null means default/random
+  public $potentialSkills; // array of enabled SSTRAITS.TXT index if HotA5+, else []
+
+  static function factoryIf(object $options) {
+    return $options->class === 104 or
+           // HotA custom object #2 subtype 0 = Seafaring Academy (University-like payload).
+           ($options->class === 146 and $options->subclass === 0);
+  }
+
+  protected function readH3M(Context $cx, array $options) {
+    parent::readH3M($cx, $options);
+
+    if ($cx->isHotAFeatureLevelOrUp(5)) {
+      $this->unpack($cx, 'V customized/Bk4 potentialSkills', [
+        'customized' => ['map' => [0xFFFFFFFF => null]],
+      ]);
+    }
+  }
+
+  protected function writeH3M(Context $cx, array $options) {
+    parent::writeH3M($cx, $options);
+
+    if ($cx->isHotAFeatureLevelOrUp(5)) {
+      $this->pack($cx, 'V customized/Bk4 potentialSkills', [
+        'customized' => ['map' => [0xFFFFFFFF => null]],
+      ]);
+    } elseif (isset($this->customized) or !empty($this->potentialSkills)) {
+      $cx->warning('$%s: supported in HotA5+', 'customized/potentialSkills');
+    }
+  }
+}
+Structure::$factories['objectDetails']['university'] = [
+  'if' => [ObjectDetails_University::class, 'factoryIf'],
+  'classes' => [ObjectDetails_University::class],
+];
+
+class ObjectDetails_BlackMarket extends ObjectDetails {
+  public $offers = []; // array of [artifact => int|null, spell => int|null] (HotA5+ only)
+
+  protected function readH3M(Context $cx, array $options) {
+    parent::readH3M($cx, $options);
+
+    if ($cx->isHotAFeatureLevelOrUp(5)) {
+      foreach (range(0, 6) as $i) {
+        list($artifact, $spell) = $this->unpack($cx, 'v artifact/v spell', false);
+        $this->offers[] = [
+          'artifact' => $artifact === 0xFFFF ? null : $artifact,
+          'spell' => $spell === 0xFFFF ? null : $spell,
+        ];
+      }
+    }
+  }
+
+  protected function writeH3M(Context $cx, array $options) {
+    parent::writeH3M($cx, $options);
+
+    if ($cx->isHotAFeatureLevelOrUp(5)) {
+      $offers = array_values($this->offers ?: []);
+      foreach (range(0, 6) as $i) {
+        $offer = isset($offers[$i]) ? $offers[$i] : [];
+        $this->pack($cx, 'v artifact/v spell', [
+          'artifact' => ['value' =>
+            (array_key_exists('artifact', $offer) and $offer['artifact'] !== null)
+              ? $offer['artifact'] : 0xFFFF],
+          'spell' => ['value' =>
+            (array_key_exists('spell', $offer) and $offer['spell'] !== null)
+              ? $offer['spell'] : 0xFFFF],
+        ]);
+      }
+      if (count($offers) > 7) {
+        $cx->warning('$offers: using first 7 entries, got %d', count($offers));
+      }
+    } elseif (!empty($this->offers)) {
+      $cx->warning('$%s: supported in HotA5+', 'offers');
+    }
+  }
+}
+Structure::$factories['objectDetails']['blackMarket'] = [
+  'if' => function (object $options) { return $options->class === 7; },
+  'classes' => [ObjectDetails_BlackMarket::class],
+];
+
+class ObjectDetails_Hota5RewardWithGarbage extends ObjectDetails {
+  static $classes = [29, 63, 102]; // FLOTSAM, PYRAMID, TREE_OF_KNOWLEDGE
+
+  static function factoryIf(object $options) {
+    return in_array($options->class, static::$classes) or
+      // HotA custom object #1: 2 = Jetsam, 3 = Vial of Mana.
+      ($options->class === 145 and in_array($options->subclass, [2, 3]));
+  }
+
+  public $hota5Content; // int if HotA5+ and not default, else null
+  public $hota5Data; // int raw payload/garbage dword
+
+  protected function readH3M(Context $cx, array $options) {
+    parent::readH3M($cx, $options);
+
+    if ($cx->isHotAFeatureLevelOrUp(5)) {
+      $this->unpack($cx, 'V hota5Content/V hota5Data');
+      $this->hota5Content === 0xFFFFFFFF and $this->hota5Content = null;
+    }
+  }
+
+  protected function writeH3M(Context $cx, array $options) {
+    parent::writeH3M($cx, $options);
+
+    if ($cx->isHotAFeatureLevelOrUp(5)) {
+      $this->pack($cx, 'V hota5Content/V hota5Data', [
+        'hota5Content' => ['value' =>
+          $this->packDefault($cx, 'hota5Content', 0xFFFFFFFF)],
+        'hota5Data' => ['value' =>
+          $this->packDefault($cx, 'hota5Data', 0xFFFFFFFF)],
+      ]);
+    } elseif (isset($this->hota5Content) or isset($this->hota5Data)) {
+      $cx->warning('$%s: supported in HotA5+', 'hota5Content/hota5Data');
+    }
+  }
+}
+Structure::$factories['objectDetails']['hota5RewardWithGarbage'] = [
+  'if' => [ObjectDetails_Hota5RewardWithGarbage::class, 'factoryIf'],
+  'classes' => [ObjectDetails_Hota5RewardWithGarbage::class],
+];
+
+class ObjectDetails_Hota5RewardPayload14 extends ObjectDetails {
+  static $classes = [12, 39, 105]; // CAMPFIRE, LEAN_TO, WAGON
+
+  static function factoryIf(object $options) {
+    return in_array($options->class, static::$classes) or
+      // HotA custom object #1: 0 = Ancient Lamp, 1 = Sea Barrel.
+      ($options->class === 145 and in_array($options->subclass, [0, 1]));
+  }
+
+  public $hota5Content; // int if HotA5+ and not default, else null
+  public $hota5Artifact; // int raw artifact dword
+  public $hota5AmountA; // int raw amount dword
+  public $hota5ResourceA; // int raw resource byte
+  public $hota5AmountB; // int raw amount dword
+  public $hota5ResourceB; // int raw resource byte
+
+  protected function readH3M(Context $cx, array $options) {
+    parent::readH3M($cx, $options);
+
+    if ($cx->isHotAFeatureLevelOrUp(5)) {
+      $this->unpack($cx, 'V hota5Content/V hota5Artifact/V hota5AmountA/C hota5ResourceA/V hota5AmountB/C hota5ResourceB');
+      $this->hota5Content === 0xFFFFFFFF and $this->hota5Content = null;
+    }
+  }
+
+  protected function writeH3M(Context $cx, array $options) {
+    parent::writeH3M($cx, $options);
+
+    if ($cx->isHotAFeatureLevelOrUp(5)) {
+      $this->pack($cx, 'V hota5Content/V hota5Artifact/V hota5AmountA/C hota5ResourceA/V hota5AmountB/C hota5ResourceB', [
+        'hota5Content' => ['value' =>
+          $this->packDefault($cx, 'hota5Content', 0xFFFFFFFF)],
+        'hota5Artifact' => ['value' =>
+          isset($this->hota5Artifact) ? $this->hota5Artifact : 0xFFFFFFFF],
+        'hota5AmountA' => ['value' =>
+          isset($this->hota5AmountA) ? $this->hota5AmountA : 0xFFFFFFFF],
+        'hota5ResourceA' => ['value' =>
+          isset($this->hota5ResourceA) ? $this->hota5ResourceA : 0xFF],
+        'hota5AmountB' => ['value' =>
+          isset($this->hota5AmountB) ? $this->hota5AmountB : 0xFFFFFFFF],
+        'hota5ResourceB' => ['value' =>
+          isset($this->hota5ResourceB) ? $this->hota5ResourceB : 0xFF],
+      ]);
+    } elseif (isset($this->hota5Content) or isset($this->hota5Artifact) or
+              isset($this->hota5AmountA) or isset($this->hota5ResourceA) or
+              isset($this->hota5AmountB) or isset($this->hota5ResourceB)) {
+      $cx->warning('$%s: supported in HotA5+', 'hota5Content/*');
+    }
+  }
+}
+Structure::$factories['objectDetails']['hota5RewardPayload14'] = [
+  'if' => [ObjectDetails_Hota5RewardPayload14::class, 'factoryIf'],
+  'classes' => [ObjectDetails_Hota5RewardPayload14::class],
+];
+
+class ObjectDetails_Hota5GraveReward extends ObjectDetails {
+  static function factoryIf(object $options) {
+    // HotA grave (BORDER_GATE hack in map templates).
+    return $options->class === 212 and $options->subclass === 1001;
+  }
+
+  public $hota5Content; // int if HotA5+ and not default/random, else null
+  public $hota5Artifact; // int raw artifact dword
+  public $hota5AmountA; // int raw amount dword
+  public $hota5ResourceA; // int raw resource byte
+  public $hota5TailA; // int raw trailing dword
+  public $hota5TailB; // int raw trailing byte
+
+  protected function readH3M(Context $cx, array $options) {
+    parent::readH3M($cx, $options);
+
+    if ($cx->isHotAFeatureLevelOrUp(5)) {
+      $this->unpack($cx, 'V hota5Content/V hota5Artifact/V hota5AmountA/C hota5ResourceA/V hota5TailA/C hota5TailB');
+      $this->hota5Content === 0xFFFFFFFF and $this->hota5Content = null;
+    }
+  }
+
+  protected function writeH3M(Context $cx, array $options) {
+    parent::writeH3M($cx, $options);
+
+    if ($cx->isHotAFeatureLevelOrUp(5)) {
+      $this->pack($cx, 'V hota5Content/V hota5Artifact/V hota5AmountA/C hota5ResourceA/V hota5TailA/C hota5TailB', [
+        'hota5Content' => ['value' =>
+          $this->packDefault($cx, 'hota5Content', 0xFFFFFFFF)],
+        'hota5Artifact' => ['value' =>
+          isset($this->hota5Artifact) ? $this->hota5Artifact : 0xFFFFFFFF],
+        'hota5AmountA' => ['value' =>
+          isset($this->hota5AmountA) ? $this->hota5AmountA : 0xFFFFFFFF],
+        'hota5ResourceA' => ['value' =>
+          isset($this->hota5ResourceA) ? $this->hota5ResourceA : 0xFF],
+        'hota5TailA' => ['value' =>
+          isset($this->hota5TailA) ? $this->hota5TailA : 0xFFFFFFFF],
+        'hota5TailB' => ['value' =>
+          isset($this->hota5TailB) ? $this->hota5TailB : 0xFF],
+      ]);
+    } elseif (isset($this->hota5Content) or isset($this->hota5Artifact) or
+              isset($this->hota5AmountA) or isset($this->hota5ResourceA) or
+              isset($this->hota5TailA) or isset($this->hota5TailB)) {
+      $cx->warning('$%s: supported in HotA5+', 'hota5Content/*');
+    }
+  }
+}
+Structure::$factories['objectDetails']['hota5GraveReward'] = [
+  'if' => [ObjectDetails_Hota5GraveReward::class, 'factoryIf'],
+  'classes' => [ObjectDetails_Hota5GraveReward::class],
+];
+
 class ObjectDetails_SeerHut extends ObjectDetails_QuestGuard {
   public $reward; // Reward, null if none
 
@@ -4894,33 +6231,145 @@ class ObjectDetails_SeerHut extends ObjectDetails_QuestGuard {
     $this->pack($cx, 'z 2');
   }
 }
-class ObjectDetails_SeerHutHotA extends ObjectDetails_SeerHut {
-  public $recurring; // bool if HotA, else null
+class ObjectDetails_SeerHutHotAQuest extends ObjectDetails_QuestGuard {
+  public $reward; // Reward, null if none
 
   protected function readH3M(Context $cx, array $options) {
-    list($count) = $this->unpack($cx, 'V questCount', false);
-    if ($count > 1) {
-      throw new \RuntimeException("HotA's SeerHut \$questCount of $count is unsupported.");
+    if ($cx->isOrUp('AB')) {
+      parent::readH3M($cx, $options);
+    } else {
+      $quest = new Quest_Artifacts;
+      $quest->artifacts[] = $artifact = new Artifact;
+      $artifact->unpack($cx, 'C artifact');
+
+      if ($artifact->artifact !== 0xFF) {
+        $this->quest = $quest;
+      }
     }
 
-    $this->recurring = !$count;
-    $this->recurring or parent::readH3M($cx, $options);
-
-    list($count) = $this->unpack($cx, 'V recurringQuestCount', false);
-    if ($count !== (int) $this->recurring) {
-      throw new \RuntimeException("HotA's SeerHut \$recurringQuestCount of $count is unsupported.");
-    }
-
-    $this->recurring and parent::readH3M($cx, $options);
+    list($type) = $this->unpack($cx, 'C rewardType', false);
+    $type and $this->factory($cx, 'reward', 'reward', compact('type'));
   }
 
   protected function writeH3M(Context $cx, array $options) {
-    // Actually V but b+z allows pack() to warn on wrong type of $recurring.
-    $this->pack($cx, 'b questCount/z 3', !$this->recurring);
-    $this->recurring or parent::writeH3M($cx, $options);
+    if ($cx->isOrUp('AB')) {
+      parent::writeH3M($cx, $options);
+    } else {
+      if ($this->quest) {
+        if (get_class($this->quest) === Quest_Artifacts::class) {
+          $artifacts = $this->quest->artifacts;
+        } else {
+          $cx->warning('$%s: supported in AB+', 'quest');
+        }
+      }
+      if (empty($artifacts)) {
+        $art = 0xFF;
+      } else {
+        count($artifacts) > 1 and $cx->warning('$%s: supported in AB+', 'quest');
+        $art = reset($artifacts)->artifact;
+      }
+      $this->pack($cx, 'C artifact', $art);
+    }
 
-    $this->pack($cx, 'b recurringQuestCount/z 3', $this->recurring);
-    $this->recurring and parent::writeH3M($cx, $options);
+    $this->packFactory($cx, 'reward', 'reward', "\0");
+  }
+}
+class ObjectDetails_SeerHutHotA extends ObjectDetails_SeerHut {
+  const LEGACY_PROPS = [
+    'quest',
+    'deadline',
+    'firstMessage',
+    'unmetMessage',
+    'metMessage',
+    'reward',
+  ];
+
+  public $recurring; // bool if single-branch HotA SeerHut, else null
+  public $quests = []; // array of ObjectDetails_SeerHutHotAQuest
+  public $recurringQuests = []; // array of ObjectDetails_SeerHutHotAQuest
+
+  protected function readH3M(Context $cx, array $options) {
+    list($count) = $this->unpack($cx, 'V questCount', false);
+    while ($count--) {
+      ($this->quests[] = new ObjectDetails_SeerHutHotAQuest)
+        ->readUncompressedH3M($cx, $options);
+    }
+
+    list($count) = $this->unpack($cx, 'V recurringQuestCount', false);
+    while ($count--) {
+      ($this->recurringQuests[] = new ObjectDetails_SeerHutHotAQuest)
+        ->readUncompressedH3M($cx, $options);
+    }
+    $this->unpack($cx, 'z 2');
+
+    if ($this->quests and !$this->recurringQuests) {
+      $this->recurring = false;
+      if (count($this->quests) === 1) {
+        $this->mergeFrom(reset($this->quests), self::LEGACY_PROPS);
+      }
+    } elseif (!$this->quests and $this->recurringQuests) {
+      $this->recurring = true;
+      if (count($this->recurringQuests) === 1) {
+        $this->mergeFrom(reset($this->recurringQuests), self::LEGACY_PROPS);
+      }
+    } else {
+      $this->recurring = null;
+    }
+  }
+
+  protected function writeH3M(Context $cx, array $options) {
+    $quests = $this->quests ?: [];
+    $recurringQuests = $this->recurringQuests ?: [];
+
+    if (!$quests and !$recurringQuests) {
+      $entry = (new ObjectDetails_SeerHutHotAQuest)->mergeFrom($this, self::LEGACY_PROPS);
+
+      if ($this->recurring !== null and !is_bool($this->recurring)) {
+        $cx->warning('$%s: bool value %s instead of bool/null (treated as bool)',
+          'recurring', gettype($this->recurring));
+      }
+
+      if ($this->recurring) {
+        $recurringQuests[] = $entry;
+      } else {
+        $quests[] = $entry;
+      }
+    } elseif ($this->recurring !== null) {
+      if ($this->recurring and $quests) {
+        $cx->warning('$%s is true but $%s is non-empty', 'recurring', 'quests');
+      } elseif (!$this->recurring and $recurringQuests) {
+        $cx->warning('$%s is false but $%s is non-empty', 'recurring', 'recurringQuests');
+      }
+    }
+
+    $this->pack($cx, 'V questCount', count($quests));
+    foreach ($quests as $i => $quest) {
+      if ($quest instanceof ObjectDetails_SeerHut and
+          !($quest instanceof ObjectDetails_SeerHutHotAQuest)) {
+        $quest = (new ObjectDetails_SeerHutHotAQuest)->mergeFrom($quest,
+          self::LEGACY_PROPS);
+      } elseif (!($quest instanceof ObjectDetails_SeerHutHotAQuest)) {
+        $cx->warning('$%s[%d]: expected %s, got %s (using empty entry)',
+          'quests', $i, ObjectDetails_SeerHutHotAQuest::class, is_object($quest) ? get_class($quest) : gettype($quest));
+        $quest = new ObjectDetails_SeerHutHotAQuest;
+      }
+      $quest->writeUncompressedH3M($cx, $options);
+    }
+
+    $this->pack($cx, 'V recurringQuestCount', count($recurringQuests));
+    foreach ($recurringQuests as $i => $quest) {
+      if ($quest instanceof ObjectDetails_SeerHut and
+          !($quest instanceof ObjectDetails_SeerHutHotAQuest)) {
+        $quest = (new ObjectDetails_SeerHutHotAQuest)->mergeFrom($quest,
+          self::LEGACY_PROPS);
+      } elseif (!($quest instanceof ObjectDetails_SeerHutHotAQuest)) {
+        $cx->warning('$%s[%d]: expected %s, got %s (using empty entry)',
+          'recurringQuests', $i, ObjectDetails_SeerHutHotAQuest::class, is_object($quest) ? get_class($quest) : gettype($quest));
+        $quest = new ObjectDetails_SeerHutHotAQuest;
+      }
+      $quest->writeUncompressedH3M($cx, $options);
+    }
+    $this->pack($cx, 'z 2');
   }
 }
 Structure::$factories['objectDetails']['seerHut'] = [
@@ -5133,6 +6582,10 @@ class Reward_Artifact extends Reward {
     ($this->artifact = new Artifact)->readUncompressedH3M($cx, [
       'size' => $cx->isOrUp('AB') ? 'v' : 'C',
     ]);
+    if ($cx->isHotAFeatureLevelOrUp(5)) {
+      list($scrollSpell) = $this->unpack($cx, 'v scrollSpell', false);
+      $this->artifact->scrollSpell = $scrollSpell === 0xFFFF ? null : $scrollSpell;
+    }
   }
 
   protected function writeH3M(Context $cx, array $options) {
@@ -5140,6 +6593,14 @@ class Reward_Artifact extends Reward {
     $this->artifact->writeUncompressedH3M($cx, [
       'size' => $cx->isOrUp('AB') ? 'v' : 'C',
     ]);
+    if ($cx->isHotAFeatureLevelOrUp(5)) {
+      $this->pack($cx, 'v scrollSpell', [
+        'scrollSpell' => ['value' =>
+          isset($this->artifact->scrollSpell) ? $this->artifact->scrollSpell : 0xFFFF],
+      ]);
+    } elseif (isset($this->artifact->scrollSpell)) {
+      $cx->warning('$%s: supported in HotA5+', 'artifact.scrollSpell');
+    }
   }
 }
 Structure::$factories['reward']['artifact'] = [
